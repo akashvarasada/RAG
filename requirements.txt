@@ -1,0 +1,20 @@
+# Required Python libraries for building a Local RAG Chatbot
+
+# Core RAG Frameworks
+langchain # For orchestrating LLM applications
+llama-index # Alternative framework for RAG (if used)
+
+# Local LLM Interface
+# Choose one based on your local setup:
+ollama # If using Ollama to run local LLMs
+ctransformers # For running GGUF/GGML models locally (e.g., with LlamaCpp)
+
+# Vector Database Client
+chromadb # Local vector database storage
+faiss-cpu # High-performance similarity search library (optional, depending on setup)
+TurboQuant # Note: If using specialized services like TurboQuant, additional SDKs or client libraries will be required.
+
+# Utility and Embedding Generation
+sentence-transformers # For generating embeddings locally
+pydantic # Data validation and settings management
+tiktoken # Token counting for LLM context management
