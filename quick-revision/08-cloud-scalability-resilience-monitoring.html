@@ -1,0 +1,712 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>8. Scalability, Resilience, Cost &amp; Monitoring — Quick Revision</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-title="8. Scalability, Resilience, Cost &amp; Monitoring">
+<div class="layout">
+<aside class="sidebar"></aside>
+<main>
+  <h1>Scalability, Resilience, Cost &amp; Monitoring</h1>
+  <p class="subtitle">Running Gen AI APIs and agent platforms on AWS, Azure and GCP: reference architectures, scaling under provider rate limits, retries, circuit breakers and fallbacks, multi-region DR, FinOps for tokens and GPUs, real-time metrics and logs, SLOs, and debugging AI systems in production. Docker, CI/CD eval gates, GPU sizing, the managed-AI-services map, OTel GenAI tracing, Langfuse/LangSmith, per-tenant cost attribution, RAGAS and guardrails are in topic 6.</p>
+
+  <div class="tldr">
+    <h3>TL;DR — 60-second recap</h3>
+    <ul>
+      <li><b>Shape:</b> stateless API tier (streaming) → LLM gateway (routing, quotas, fallbacks, caching) → model providers / self-hosted pool. Long agent jobs go through a <b>queue + workers</b>, with state in DynamoDB / Cosmos DB / Firestore + Redis. Secrets come from a vault via workload identity, and model endpoints sit behind private networking.</li>
+      <li><b>The real ceiling is provider quota (TPM/RPM), not your pods.</b> Scale-out beyond your quota just turns into 429s. Pool quota across regions and deployments, and shed or queue load before you reach it.</li>
+      <li><b>Autoscale on demand signals:</b> concurrency or in-flight streams for the API tier, queue depth for workers, waiting requests / KV-cache usage for GPU pools (topic 6). CPU% is the wrong signal for I/O-bound LLM proxies.</li>
+      <li><b>Retry only transient errors</b> (408, 429, 500, 502, 503, 504, connection resets) with capped exponential backoff + full jitter. Honour <code>Retry-After</code>. Never retry 400/401/403/404/422 or content-filter blocks. Retry at one layer only.</li>
+      <li><b>Resilience kit:</b> timeouts on everything (separate connect, TTFT and total), idempotency keys on side-effecting calls, circuit breakers per provider/deployment, bulkheads per tenant/feature, and a fallback chain (same model in another region → different provider → smaller model → cache → retrieval-only answer).</li>
+      <li><b>Multi-AZ is the default. Go multi-region only for a stated RTO/RPO.</b> For LLM APIs, model capacity is the most common "region outage", so put cross-region inference / global deployments first and keep the app stack multi-region active-passive unless the business really needs active-active.</li>
+      <li><b>FinOps levers by impact:</b> model routing/cascades, then prompt caching, then output-token control (max_tokens, concise formats), then context trimming, then batch APIs (~50% off), then semantic caching (careful), then provisioned throughput only above the break-even utilisation, then spot GPUs / quantised models / scale-to-zero for self-hosted.</li>
+      <li><b>Metrics:</b> RED for APIs, USE for GPUs/queues, plus LLM-specific ones: TTFT, ITL, tokens/s, tokens and $ per request, cache hit rate, 429 rate, tool-call error rate, guardrail block rate, refusal rate, empty-retrieval rate.</li>
+      <li><b>Logs:</b> structured JSON with <code>trace_id</code>/<code>request_id</code>/<code>tenant</code> bound through contextvars. Redact prompts/PII before they leave the process, sample the success path, and tier retention, because log ingest can cost more than inference.</li>
+      <li><b>SLOs + multi-window burn-rate alerts</b> (14.4× over 1h/5m pages, 6× over 6h/30m pages, 1× over 3d/6h tickets). Alert on symptoms rather than causes, and attach a runbook to every page.</li>
+      <li><b>Debug loop:</b> find the trace, replay it with the same prompt version, model snapshot and params, reproduce it in a notebook, fix it, add the case to the eval set, and gate the release (topic 6).</li>
+    </ul>
+  </div>
+
+  <section>
+    <h2>Reference architecture: Gen AI API / agent platform on AWS, Azure, GCP</h2>
+    <p>The same logical architecture maps onto all three clouds. Interviewers want you to draw the logical boxes first, then name the cloud services, then justify the compute choice.</p>
+    <div class="flow">                 ┌──────────── Edge: WAF + CDN + global LB (TLS, auth offload, geo routing) ────────────┐
+ Client (SSE/WS) ──►│ CloudFront+WAF / Route 53   ·   Azure Front Door+WAF   ·   Cloud Armor + global ext. ALB │
+                 └───────────────────────────────────────┬──────────────────────────────────────────────┘
+                                                         ▼
+          ┌──────────────── Stateless API tier (FastAPI, streaming, authN/Z, request validation) ───────────────┐
+          │  ECS Fargate / EKS / Lambda   ·   Container Apps / AKS / Functions   ·   Cloud Run / GKE           │
+          └───────┬───────────────────────────────┬────────────────────────────────────────┬─────────────────┘
+       sync chat  │                  long job     │ enqueue (job_id, idempotency key)      │ read/write state
+                  ▼                               ▼                                        ▼
+   ┌──── LLM gateway ─────────────┐     ┌──── Queue ───────────────────┐       ┌──── State ─────────────────────┐
+   │ routing, quotas per tenant,  │     │ SQS (+DLQ) · Service Bus     │       │ DynamoDB · Cosmos DB ·         │
+   │ retries, fallbacks, caching, │     │ (sessions, DLQ) · Pub/Sub    │       │ Firestore (sessions, jobs,     │
+   │ token metering               │     │ (dead-letter topic)          │       │ agent checkpoints)             │
+   │ LiteLLM · APIM AI gateway ·  │     └──────────────┬───────────────┘       │ Redis: ElastiCache · Azure     │
+   │ Apigee · Envoy AI Gateway    │                    ▼                       │ Managed Redis · Memorystore    │
+   └───────┬──────────────────────┘     ┌──── Async workers / agents ──┐       │ (rate limits, cache, locks)    │
+           │◄───────────────────────────│ ECS/EKS · Container Apps     │       └────────────────────────────────┘
+           │                            │ jobs/KEDA · Cloud Run jobs   │
+           ▼                            └──────────────────────────────┘
+   ┌──── Models (private endpoints) ───────────────────────────────────────────────────────────────────────┐
+   │ Bedrock (cross-region inference)  ·  Azure OpenAI / Foundry (Global / Data Zone deployments)  ·        │
+   │ Vertex AI Gemini (global endpoint)  ·  self-hosted vLLM GPU pool on EKS / AKS / GKE                   │
+   └───────────────────────────────────────────────────────────────────────────────────────────────────────┘
+   Cross-cutting: Secrets Manager · Key Vault · Secret Manager  |  workload identity  |  PrivateLink · Private
+   Endpoint · Private Service Connect  |  OTel collector → CloudWatch/X-Ray · Azure Monitor · Cloud Ops</div>
+
+    <h3>Building blocks side by side</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Concern</th><th>AWS</th><th>Azure</th><th>GCP</th></tr></thead>
+      <tbody>
+        <tr><td>Serverless functions</td><td>Lambda (15 min max, response streaming via function URLs)</td><td>Functions (Flex Consumption)</td><td>Cloud Run functions</td></tr>
+        <tr><td>Serverless containers</td><td>ECS on Fargate, App Runner</td><td>Container Apps (KEDA built in, scale to zero, serverless GPU)</td><td>Cloud Run (request concurrency, scale to zero, GPU support)</td></tr>
+        <tr><td>Kubernetes</td><td>EKS (+ Karpenter)</td><td>AKS (+ KEDA add-on, node auto-provisioning)</td><td>GKE (Autopilot / Standard)</td></tr>
+        <tr><td>Queue / pub-sub</td><td>SQS (standard / FIFO), SNS, EventBridge, Kinesis/MSK</td><td>Service Bus (queues, topics, sessions), Event Grid, Event Hubs</td><td>Pub/Sub, Cloud Tasks (rate-limited HTTP dispatch), Eventarc</td></tr>
+        <tr><td>Workflow / orchestration</td><td>Step Functions</td><td>Durable Functions, Logic Apps</td><td>Workflows</td></tr>
+        <tr><td>Key-value / document state</td><td>DynamoDB (global tables)</td><td>Cosmos DB (multi-region writes)</td><td>Firestore, Spanner, Bigtable</td></tr>
+        <tr><td>Redis</td><td>ElastiCache / MemoryDB</td><td>Azure Managed Redis</td><td>Memorystore</td></tr>
+        <tr><td>Secrets / keys</td><td>Secrets Manager, KMS</td><td>Key Vault</td><td>Secret Manager, Cloud KMS</td></tr>
+        <tr><td>Workload identity</td><td>IRSA / EKS Pod Identity, task roles</td><td>Managed Identity, Workload Identity (AKS)</td><td>Service accounts, GKE Workload Identity Federation</td></tr>
+        <tr><td>Private access to models</td><td>VPC interface endpoints (PrivateLink) for Bedrock</td><td>Private Endpoint for Azure OpenAI / Foundry, disable public access</td><td>Private Service Connect, VPC Service Controls perimeter</td></tr>
+        <tr><td>Global entry</td><td>Route 53, CloudFront, Global Accelerator</td><td>Front Door, Traffic Manager</td><td>Global external Application LB, Cloud DNS</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>Choosing compute for the API / agent tier</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Option</th><th>Good for</th><th>Watch out</th></tr></thead>
+      <tbody>
+        <tr><td>Lambda / Azure Functions / Cloud Run functions</td><td>Spiky, low-volume, event-driven glue (ingestion triggers, webhooks, small tools)</td><td>Time limits (Lambda 15 min). With one request per instance on Lambda, you pay idle time while waiting on the LLM. Cold starts with heavy SDKs. Streaming support varies. Front-door timeouts (API Gateway's integration default is 29 s).</td></tr>
+        <tr><td>Fargate / Container Apps / Cloud Run</td><td>Default for most Gen AI APIs: containers, many concurrent streams per instance, autoscaling, low ops</td><td>Cloud Run concurrency defaults to 80 (max 1000) and request timeout to 5 min (max 60 min). Set min instances for latency. Long agent jobs go to jobs/workers, not the request path.</td></tr>
+        <tr><td>EKS / AKS / GKE</td><td>Platform teams, self-hosted GPU inference, many services, custom autoscaling (KEDA, Karpenter), service mesh</td><td>Ops burden, upgrades, GPU node pools, cost of idle nodes. Only worth it if you need the control.</td></tr>
+      </tbody>
+    </table></div>
+    <div class="callout tip"><span class="label">Tip</span><p>An LLM proxy spends more than 95% of its time waiting on network I/O. Use async workers with high per-instance concurrency (Cloud Run concurrency 50–250, uvicorn async) rather than one-request-per-instance functions. That choice alone can cut compute cost by an order of magnitude.</p></div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"I default to serverless containers (Fargate, Container Apps or Cloud Run) for the stateless streaming API and the workers. I only use Kubernetes when we self-host models or need a platform for many teams. Long agent runs never live on the request path: they become jobs on a queue with checkpointed state, so a pod restart costs a step, not the whole run."</p></div>
+  </section>
+
+  <section>
+    <h2>Scalability</h2>
+    <h3>Stateless API tier and horizontal autoscaling</h3>
+    <ul>
+      <li><b>Stateless:</b> no conversation memory in the process. Session state, agent checkpoints and rate-limit counters live in Redis or the document DB, so any replica can serve any request, rolling deploys are safe and autoscaling is trivial. Use sticky sessions only for WebSockets, and even then the state must be recoverable.</li>
+      <li><b>K8s HPA</b> scales on CPU/memory or custom/external metrics (<code>autoscaling/v2</code>). For LLM proxies, use custom metrics such as in-flight requests per pod or active SSE streams.</li>
+      <li><b>KEDA</b> is event-driven autoscaling (queue length, Prometheus query, Kafka lag, cron) and supports scale to zero. It runs natively on Azure Container Apps and as an add-on on AKS.</li>
+      <li><b>Cloud Run</b> scales on request concurrency and CPU. Tune <code>--concurrency</code>, <code>--min-instances</code> (warm pool) and <code>--max-instances</code> (protects downstream quota). Max instances is your cheapest load-shedding knob.</li>
+    </ul>
+    <pre><code># Cloud Run: async FastAPI streaming service
+gcloud run deploy chat-api --image=$IMG --region=europe-west1 \
+  --concurrency=100 --min-instances=2 --max-instances=40 \
+  --timeout=900 --cpu=2 --memory=2Gi --no-cpu-throttling</code></pre>
+    <p><code>--no-cpu-throttling</code> (instance-based billing) keeps CPU allocated outside request handling, which you need for background flushes such as OTel exporters and buffered logs.</p>
+
+    <h3>Async workers and queues for long jobs</h3>
+    <p>Document ingestion, deep-research agents, batch evals and report generation run longer than HTTP timeouts allow. The pattern: <code>POST /jobs</code> returns <code>202</code> and a <code>job_id</code>. A worker pulls from the queue, checkpoints progress to the state store, and the client polls or subscribes (SSE/webhook) for status.</p>
+    <dl class="kv">
+      <dt>SQS</dt><dd>Visibility timeout must exceed max processing time, or you extend it with heartbeats via <code>ChangeMessageVisibility</code>. DLQ after <code>maxReceiveCount</code>. Standard queues are at-least-once, so handlers must be idempotent. FIFO gives a 5-minute deduplication window.</dd>
+      <dt>Service Bus</dt><dd>Peek-lock with lock renewal, DLQ, duplicate detection, and sessions for ordered per-conversation processing.</dd>
+      <dt>Pub/Sub</dt><dd>Ack deadline up to 600 s (client libraries extend leases automatically), dead-letter topics, optional exactly-once delivery (pull), ordering keys. For rate-controlled dispatch to an HTTP worker, Cloud Tasks is often the better fit.</dd>
+    </dl>
+    <div class="callout warn"><span class="label">Gotcha</span><p>A worker that takes 6 minutes on a 5-minute visibility timeout gets processed twice, which means two LLM bills and possibly two emails sent. Heartbeat or extend the lock, store <code>job_id</code> state transitions with a conditional write, and make every side effect idempotent.</p></div>
+
+    <h3>Backpressure and load shedding</h3>
+    <ul>
+      <li><b>Bound everything:</b> per-replica concurrency limit (an <code>asyncio.Semaphore</code>, see topic 1), bounded queues, max instances. An unbounded queue just converts overload into latency and timeouts.</li>
+      <li><b>Admission control at the gateway:</b> per-tenant token buckets in TPM and RPM, using a Redis Lua script or the gateway's policy (APIM <code>llm-token-limit</code>, LiteLLM budgets). Estimate the token cost before the call (prompt tokens + max_tokens) and settle it after.</li>
+      <li><b>Shed early and cheaply:</b> return <code>429</code> with <code>Retry-After</code> (or <code>503</code>) at the edge rather than accepting work you'll time out on. Shed by priority: free tier and batch first, paid interactive last.</li>
+      <li><b>Deadline propagation:</b> pass a deadline downstream. If the remaining budget is below the expected TTFT, fail fast or degrade.</li>
+    </ul>
+
+    <h3>Connection pooling</h3>
+    <ul>
+      <li>Create <b>one</b> <code>httpx.AsyncClient</code> / <code>AsyncOpenAI</code> / <code>AsyncAzureOpenAI</code> per process at startup (FastAPI lifespan) and reuse it. A client per request means a TLS handshake per request, which causes ephemeral port exhaustion and adds latency.</li>
+      <li>Set <code>httpx.Limits(max_connections=..., max_keepalive_connections=...)</code> to match the semaphore, and use HTTP/2 where supported.</li>
+      <li>For databases, use pool size × replicas ≤ DB max connections. Put RDS Proxy, PgBouncer or the Cloud SQL connector in front when serverless fan-out can open thousands of connections.</li>
+    </ul>
+
+    <h3>GPU pools and cold starts</h3>
+    <p>Scale self-hosted inference on <b>requests waiting</b> and <b>KV-cache usage</b> via KEDA, with Karpenter or the node autoscaler underneath. Details are in topic 6. The architect-level trade-off is cold starts:</p>
+    <div class="flow">GPU pod cold start ≈ node provision (1–5 min if no free node) + image pull (multi-GB CUDA image)
+                     + weight load (e.g. 140 GB at ~1–2 GB/s from object storage ≈ 1–2+ min) + CUDA graph capture / warmup
+Mitigate: warm minimum replicas · pre-pulled images / image streaming · weights on local NVMe or a node cache ·
+          safetensors + fast loaders · smaller / quantised models · scheduled pre-scaling before known peaks</div>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Scale-to-zero for a GPU model means a minutes-long first request. That's fine for internal batch, dev endpoints or overnight eval jobs, but not for a user-facing chat SLO. A common compromise: min 1 replica in business hours (scheduled scaling) and zero at night, with requests queued or routed to a managed API while the pool warms.</p></div>
+
+    <h3>Provider rate limits are the real ceiling</h3>
+    <ul>
+      <li>Hosted models enforce <b>TPM</b> (tokens per minute) and <b>RPM</b> per model, deployment, region and account/project. On Azure OpenAI, TPM quota is assigned per deployment per region and RPM is derived from TPM. Bedrock has per-model, per-region quotas (raise them via Service Quotas). Vertex Gemini uses dynamic shared quota on pay-as-you-go plus optional provisioned throughput.</li>
+      <li>Limits often count <b>requested</b> <code>max_tokens</code>, not just actual output, at admission time on some providers. Setting <code>max_tokens</code> unnecessarily high burns quota.</li>
+      <li>Read the rate-limit headers (<code>x-ratelimit-remaining-tokens</code>, <code>x-ratelimit-remaining-requests</code>, <code>retry-after</code>) and feed them into the gateway's routing decision.</li>
+    </ul>
+    <h3>Quota management across regions and deployments</h3>
+    <ul>
+      <li><b>Pool capacity:</b> several deployments (regions/subscriptions/projects) behind one gateway with weighted or least-utilised routing. Use cooldowns on a deployment that returns 429.</li>
+      <li><b>Use the provider's own global routing first:</b> Azure <i>Global Standard</i> / <i>Data Zone</i> deployments, Bedrock <i>cross-region inference profiles</i> (geographic or global), and the Vertex <i>global endpoint</i>. They give higher effective quota and fewer regional 429s. Check data-residency requirements before using them.</li>
+      <li><b>Tiering:</b> provisioned throughput for baseline traffic, with spillover to pay-as-you-go for peaks (Azure supports spillover from provisioned to standard deployments). Send offline work to batch endpoints so it never competes with interactive quota.</li>
+      <li><b>Capacity planning:</b> peak RPM × (avg input + avg output tokens) = peak TPM needed, plus 30–50% headroom. Request quota increases weeks ahead of launches.</li>
+    </ul>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"Our scaling ceiling isn't Kubernetes, it's the provider's tokens-per-minute. So I capacity-plan in TPM, pool quota across regions behind a gateway with per-tenant token budgets, run baseline traffic on provisioned throughput with pay-as-you-go spillover, and push anything offline to batch APIs so it never competes with interactive traffic."</p></div>
+  </section>
+
+  <section>
+    <h2>Resilience patterns</h2>
+    <h3>Timeouts</h3>
+    <ul>
+      <li>Set them explicitly: <b>connect</b> (2–5 s), <b>time-to-first-token</b> (for example 10–30 s, larger for reasoning models), <b>stream idle / inter-chunk</b> (for example 30 s), and a <b>total</b> deadline. One flat 600 s timeout hides hung streams.</li>
+      <li>Timeouts must shrink as you go deeper (edge &gt; API &gt; gateway &gt; provider) or retries at the outer layer will fire while inner work is still running.</li>
+      <li>The OpenAI Python SDK defaults to a 10-minute timeout and <code>max_retries=2</code>. Override both deliberately, and if you add your own retry layer, set SDK retries to 0.</li>
+    </ul>
+
+    <h3>Retries: which errors, how</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Error</th><th>Retry?</th><th>Action</th></tr></thead>
+      <tbody>
+        <tr><td>429 rate limit / Bedrock <code>ThrottlingException</code> / Vertex <code>RESOURCE_EXHAUSTED</code></td><td>Yes</td><td>Honour <code>Retry-After</code>, back off with jitter, or fail over to another deployment immediately</td></tr>
+        <tr><td>500, 502, 503, 504, 529 (overloaded), connection reset, read timeout</td><td>Yes (bounded)</td><td>2–3 attempts, exponential backoff + jitter, then fall back</td></tr>
+        <tr><td>408 / client-side timeout</td><td>Yes, if idempotent</td><td>Consider a hedged request instead (topic 1)</td></tr>
+        <tr><td>400 (bad request, context length exceeded), 422, invalid JSON schema</td><td>No</td><td>Fix the request: trim context, repair schema. A blind retry repeats the failure.</td></tr>
+        <tr><td>401 / 403</td><td>No</td><td>Refresh credentials once if the token expired, then alert</td></tr>
+        <tr><td>Content-filter / safety block</td><td>No</td><td>Return a policy message and log the category</td></tr>
+        <tr><td>Malformed structured output (200 OK)</td><td>Yes, once or twice</td><td>Re-ask with the validation error, or use constrained decoding</td></tr>
+      </tbody>
+    </table></div>
+    <pre><code class="language-python">import openai, random
+from tenacity import (retry, stop_after_attempt, stop_after_delay,
+                      retry_if_exception, wait_random_exponential)
+
+client = openai.AsyncOpenAI(max_retries=0, timeout=openai.Timeout(60.0, connect=5.0))
+
+RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504, 529}
+
+def is_transient(exc: BaseException) -&gt; bool:
+    if isinstance(exc, (openai.APITimeoutError, openai.APIConnectionError)):
+        return True
+    if isinstance(exc, openai.APIStatusError):
+        return exc.status_code in RETRYABLE_STATUS
+    return False
+
+def wait_retry_after(retry_state) -&gt; float:
+    exc = retry_state.outcome.exception()
+    ra = getattr(getattr(exc, "response", None), "headers", {}).get("retry-after")
+    if ra and ra.isdigit():
+        return min(float(ra), 30.0) + random.uniform(0, 1)   # honour server hint
+    return wait_random_exponential(multiplier=0.5, max=20)(retry_state)  # full jitter
+
+@retry(retry=retry_if_exception(is_transient), wait=wait_retry_after,
+       stop=(stop_after_attempt(4) | stop_after_delay(45)), reraise=True)
+async def chat(messages, model="gpt-4.1-mini", **kw):
+    return await client.chat.completions.create(model=model, messages=messages, **kw)</code></pre>
+    <div class="callout warn"><span class="label">Gotcha</span><p><b>Retry amplification:</b> 3 retries at the client, gateway and SDK layers turn 1 request into 4 × 4 × 4 = 64 during an outage, a self-inflicted DDoS on an already-overloaded provider. Retry at <i>one</i> layer (usually the gateway), add a <b>retry budget</b> (for example, retries ≤ 10% of requests), and let the circuit breaker stop retries entirely when a dependency is down.</p></div>
+
+    <h3>Idempotency keys</h3>
+    <ul>
+      <li>The client sends <code>Idempotency-Key: &lt;uuid&gt;</code>. The server stores <code>key → status/result</code> (Redis <code>SET NX</code> with a TTL, or a DynamoDB conditional put). A duplicate returns the stored result, or <code>409</code> while the first request is still in flight.</li>
+      <li>This is critical for <b>agent tools with side effects</b> (create ticket, send email, refund). Derive the key from <code>run_id + step + tool + hash(args)</code> so a resumed or retried agent step doesn't act twice. Pass it to downstream APIs that support it (Stripe-style).</li>
+      <li>LLM calls themselves are not idempotent in output, but caching the result per key avoids paying twice for a client retry after a dropped connection.</li>
+    </ul>
+
+    <h3>Circuit breakers and bulkheads</h3>
+    <p><b>Circuit breaker:</b> <i>closed</i> (normal) → after N failures or an error rate above X% in a window → <i>open</i> (fail fast, go straight to the fallback) → after a cool-down → <i>half-open</i> (let a few probes through) → closed on success. Keep one breaker <b>per provider × model × region deployment</b>, not one global breaker.</p>
+    <pre><code class="language-python">import time, asyncio
+
+class CircuitOpen(Exception): ...
+
+class CircuitBreaker:
+    def __init__(self, fail_threshold=5, reset_after=30.0, half_open_max=1):
+        self.fail_threshold, self.reset_after = fail_threshold, reset_after
+        self.half_open_max, self.failures, self.opened_at = half_open_max, 0, None
+        self._probes = 0
+        self._lock = asyncio.Lock()
+
+    async def call(self, fn, *a, **kw):
+        async with self._lock:
+            if self.opened_at is not None:
+                if time.monotonic() - self.opened_at &lt; self.reset_after:
+                    raise CircuitOpen()
+                if self._probes &gt;= self.half_open_max:      # half-open: limit probes
+                    raise CircuitOpen()
+                self._probes += 1
+        try:
+            result = await fn(*a, **kw)
+        except Exception as e:
+            if is_transient(e):                             # only infra errors trip it
+                async with self._lock:
+                    self.failures += 1
+                    if self.failures &gt;= self.fail_threshold or self.opened_at:
+                        self.opened_at, self._probes = time.monotonic(), 0
+            raise
+        async with self._lock:
+            self.failures, self.opened_at, self._probes = 0, None, 0
+        return result</code></pre>
+    <p>Libraries: <code>pybreaker</code> (sync, optional Redis-shared state), <code>aiobreaker</code> (async). In practice gateways implement this for you: LiteLLM router cooldowns/fallbacks, Azure APIM backend circuit-breaker rules and load-balanced pools, Envoy outlier detection.</p>
+    <p><b>Bulkheads:</b> isolate resource pools so one noisy consumer can't sink everyone. Use separate semaphores, connection pools, queues, worker pools and quota/deployments per tenant tier or feature (for example, a batch-summarisation deployment separate from interactive chat), and separate node pools for embedding versus generation.</p>
+
+    <h3>Fallback chains and graceful degradation</h3>
+    <div class="flow">primary: gpt-4.1 @ Azure Data Zone EU (deployment A)
+   │ 429 / 5xx / breaker open / TTFT timeout
+   ▼
+same model, other deployment/region (B)      ← preserves behaviour; check residency
+   ▼
+equivalent model, other provider (Claude on Bedrock / Gemini on Vertex)  ← prompt must be portable, eval'd
+   ▼
+smaller / cheaper model (mini / flash / haiku)  ← flag answer as "reduced quality" if needed
+   ▼
+cached answer (exact / semantic) or retrieval-only response ("here are the 3 most relevant documents")
+   ▼
+honest failure: 503 + Retry-After, queue the request, notify when done</div>
+    <div class="callout warn"><span class="label">Gotcha</span><p>A fallback model you've never evaluated is an untested code path. Prompts, tool-calling schemas and output parsers differ across providers. Keep per-model prompt variants in the prompt registry, run the golden eval set against every model in the chain (topic 6), and canary the fallback regularly (for example, 1% of traffic) so it isn't broken on the day you need it.</p></div>
+
+    <h3>Multi-AZ vs multi-region, RTO/RPO</h3>
+    <dl class="kv">
+      <dt>RTO</dt><dd>Recovery time objective: how long you may be down.</dd>
+      <dt>RPO</dt><dd>Recovery point objective: how much data (time) you may lose.</dd>
+    </dl>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Pattern</th><th>RTO / RPO</th><th>Cost</th><th>Gen AI notes</th></tr></thead>
+      <tbody>
+        <tr><td>Multi-AZ, single region</td><td>Survives AZ loss. Region loss: hours/days.</td><td>Baseline</td><td>Default. Managed services (Fargate, Cloud Run, Cosmos DB, DynamoDB) are already zonal-redundant.</td></tr>
+        <tr><td>Backup &amp; restore</td><td>Hours / hours</td><td>Lowest</td><td>Vector index: keep source docs + embeddings in object storage so you can rebuild, but rebuilding millions of chunks takes hours.</td></tr>
+        <tr><td>Pilot light / warm standby (active-passive)</td><td>Minutes–1 h / seconds–minutes</td><td>Medium</td><td>Replicated state (DynamoDB global tables, Cosmos DB geo-replication, Firestore multi-region), IaC-ready stack, DNS/Front Door failover, pre-approved model quota in the DR region.</td></tr>
+        <tr><td>Active-active</td><td>~0 / ~0 (conflict-resolution caveats)</td><td>Highest</td><td>Global LB, multi-write DB (last-writer-wins conflicts), vector index replicated or rebuilt per region, model quota in both regions. Needed for global latency or strict availability SLAs.</td></tr>
+      </tbody>
+    </table></div>
+    <div class="callout tip"><span class="label">Tip</span><p>In practice the most frequent "regional outage" for a Gen AI app is the <b>model endpoint</b> (capacity 429s, provider incidents), not your compute. Fix that cheaply at the model layer (global/cross-region deployments plus a cross-provider fallback) before paying for an active-active application stack.</p></div>
+
+    <h3>Health checks: liveness vs readiness vs startup</h3>
+    <ul>
+      <li><b>Liveness:</b> "is the process wedged?" Keep it cheap and local (event loop responsive). <b>Never</b> call the LLM provider or DB in liveness, or a provider outage will restart every pod in a crash loop.</li>
+      <li><b>Readiness:</b> "should I get traffic?" False while warming up, while draining on SIGTERM, or when a <i>critical local</i> dependency is unavailable (for example, the model isn't loaded). For shared external dependencies, prefer degrading over going unready everywhere at once.</li>
+      <li><b>Startup probe:</b> for model servers loading weights for minutes. It stops liveness from killing the pod mid-load. vLLM exposes <code>/health</code>.</li>
+      <li><b>Graceful shutdown:</b> on SIGTERM, flip readiness, stop accepting new requests, let in-flight streams finish (<code>terminationGracePeriodSeconds</code> ≥ the longest stream), and flush telemetry.</li>
+    </ul>
+
+    <h3>Partial streaming failures</h3>
+    <ul>
+      <li>Once you've sent HTTP 200 and some tokens, you can't change the status code. Signal errors in-band, for example an SSE <code>event: error</code> with a code, and a terminal <code>event: done</code> on success, so the client can tell <i>complete</i> from <i>truncated</i>.</li>
+      <li>Options on a mid-stream provider failure: (a) surface the error with a "retry" button, or (b) continue on a fallback model by sending the original prompt + the partial assistant text as a prefix. (b) is risky: there may be style discontinuity, and some providers don't support assistant prefill.</li>
+      <li>Record partial output tokens for billing and metrics (<code>finish_reason</code> missing = truncated). Enable <code>stream_options={"include_usage": true}</code> on OpenAI-compatible APIs to get usage on the final chunk.</li>
+      <li>Detect client disconnects and cancel the upstream call (topic 1) so you don't pay for tokens nobody reads.</li>
+    </ul>
+
+    <h3>Chaos testing</h3>
+    <p>Inject faults deliberately in staging and then in production game days. Tools: AWS Fault Injection Service, Azure Chaos Studio, Chaos Mesh / LitmusChaos on K8s, or a fault-injecting mock LLM (topic 7). Scenarios: provider returns 429 for 10 minutes, 30 s TTFT, a stream cut at token 200, region failover, Redis down, queue backlog of 100k, GPU node preempted. Verify that breakers open, fallbacks engage, alerts fire with the right runbook, and the bill doesn't explode from retries.</p>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"Every model call has explicit connect, first-token and total timeouts. Transient errors get jittered backoff at exactly one layer under a retry budget. A per-deployment circuit breaker routes to an evaluated fallback chain: same model in another region, another provider, a smaller model, then a cached or retrieval-only answer. We prove it works with game days that inject 429 storms and cut streams."</p></div>
+  </section>
+
+  <section>
+    <h2>Cost efficiency (FinOps for AI)</h2>
+    <p>Cost per request = Σ (input tokens × input price + cached tokens × cached price + output tokens × output price) + retrieval/infra. Output tokens usually cost 3–8× input tokens, and reasoning tokens are billed as output. Per-tenant attribution is in topic 6, and a basic per-feature cost/latency budget is in topic 7. This section covers the levers.</p>
+
+    <h3>Levers ranked by typical impact</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Lever</th><th>Mechanism</th><th>Typical saving</th><th>Risk / trade-off</th></tr></thead>
+      <tbody>
+        <tr><td>Model routing / cascades</td><td>A classifier or rules route easy requests to a small model. Cascade: small model first, escalate on low confidence or validation failure.</td><td>40–80%</td><td>Quality regressions on misrouted queries. Needs per-route evals and a confidence signal.</td></tr>
+        <tr><td>Prompt (prefix) caching</td><td>The provider caches the KV of a stable prefix (system prompt, tools, few-shots, long docs). Anthropic: explicit <code>cache_control</code>, reads ~0.1× input price, writes 1.25× (5 min TTL) or 2× (1 h). OpenAI: automatic for prompts ≥1024 tokens. Gemini: implicit + explicit context caching.</td><td>50–90% of input cost for prefix-heavy apps, plus lower TTFT</td><td>Only exact prefix matches. Dynamic content (timestamps, user names) must go <i>after</i> the static part. TTL expiry.</td></tr>
+        <tr><td>Output control</td><td><code>max_tokens</code>, "answer in ≤ 5 bullets", structured outputs, lower reasoning effort / thinking budget</td><td>20–50%</td><td>Truncation if too tight (check <code>finish_reason == "length"</code>).</td></tr>
+        <tr><td>Context trimming</td><td>Fewer, better chunks (rerank to top 3–5), summarise long history, drop stale tool outputs from agent scratchpads</td><td>20–60% input</td><td>Recall loss. Validate with RAGAS context recall (topic 6).</td></tr>
+        <tr><td>Batch APIs</td><td>OpenAI Batch, Anthropic Message Batches, Azure OpenAI Global Batch, Bedrock batch inference, Vertex batch prediction. Async, completed within ~24 h.</td><td>~50% (provider- and model-dependent)</td><td>Not interactive. Handle partial failures per item. Separate quota (doesn't eat online TPM).</td></tr>
+        <tr><td>Exact cache</td><td>Hash of (normalised prompt + model + params + prompt version) → response in Redis</td><td>Depends on repetition (FAQ bots: high)</td><td>Must key on tenant + ACL. Invalidate on prompt/model/doc change.</td></tr>
+        <tr><td>Semantic cache</td><td>Embed the query, return the cached answer if cosine similarity is above a threshold</td><td>10–30% hits in narrow domains</td><td>Wrong-answer risk ("cancel order 123" ≈ "cancel order 456"). See the gotcha below.</td></tr>
+        <tr><td>Provisioned throughput</td><td>Reserved capacity: Azure PTU, Bedrock Provisioned Throughput (model units), Vertex Provisioned Throughput (GSUs)</td><td>Cheaper only above break-even utilisation. Also buys predictable latency.</td><td>Commitment (hourly / monthly / yearly). Idle capacity is waste.</td></tr>
+        <tr><td>Self-host: right-size, quantise, spot</td><td>Smaller fine-tuned model, AWQ/FP8 quantisation (topic 4), spot/preemptible GPUs for batch and stateless replicas, scale to zero off-hours</td><td>Spot: ~60–90% off on-demand</td><td>Preemption: AWS gives a 2-minute notice, GCP Spot and Azure Spot ~30 s. Ops cost, and only worth it at sustained high volume.</td></tr>
+      </tbody>
+    </table></div>
+    <div class="callout warn"><span class="label">Gotcha</span><p><b>Semantic caching risks:</b> serving a near-duplicate answer to a query with different entities, numbers or negation; cross-tenant leakage if the cache isn't partitioned by tenant/ACL; stale answers after the source docs change; and cache poisoning from a single bad answer. Mitigations: partition by tenant + permissions, high threshold (tune it on labelled pairs), restrict to idempotent FAQ-type intents, exclude personalised or tool-using requests, use TTLs plus invalidation on reindex, and log cache hits so they can be evaluated.</p></div>
+
+    <h3>Prompt caching: structure the prompt for it</h3>
+    <pre><code class="language-python">import anthropic
+client = anthropic.Anthropic()
+
+resp = client.messages.create(
+    model="claude-sonnet-4-5",
+    max_tokens=600,
+    system=[
+        {"type": "text", "text": SYSTEM_PROMPT_AND_POLICIES},          # static
+        {"type": "text", "text": TOOL_DOCS_AND_FEW_SHOTS,               # static, long
+         "cache_control": {"type": "ephemeral"}},                       # cache up to here
+    ],
+    messages=[{"role": "user", "content": f"{retrieved_ctx}\n\nQ: {question}"}],  # dynamic last
+)
+u = resp.usage   # cache_creation_input_tokens, cache_read_input_tokens, input_tokens, output_tokens</code></pre>
+    <p>Track <b>cache hit ratio = cached input tokens / total input tokens</b> as a first-class metric. A prompt change that inserts a timestamp at the top silently drops it to zero and raises cost and TTFT.</p>
+
+    <h3>Worked cost comparison (illustrative prices; check current list prices)</h3>
+    <p>Workload: 10M requests/month, 3,000 input tokens (2,000 of them a static system/tools prefix) and 400 output tokens per request. Large model at $3 / 1M input and $15 / 1M output. Small model at $0.25 / 1M input and $1.25 / 1M output. Cache reads cost 10% of the input price.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Scenario</th><th>Calculation</th><th>Monthly cost</th></tr></thead>
+      <tbody>
+        <tr><td>A. Everything on the large model</td><td>30B in × $3 = $90k; 4B out × $15 = $60k</td><td><b>$150k</b></td></tr>
+        <tr><td>B. A + prompt caching (~95% hit)</td><td>Effective input ≈ 1,000 + 2,000 × 0.1 = 1,200 tok → 12B × $3 = $36k; out $60k</td><td><b>~$96k</b> (−36%)</td></tr>
+        <tr><td>C. B + route 70% to the small model</td><td>Small: 8.4B × $0.25 + 2.8B × $1.25 = $5.6k. Large (30%): 3.6B × $3 + 1.2B × $15 = $28.8k</td><td><b>~$34k</b> (−77%)</td></tr>
+        <tr><td>D. C + max_tokens / concise format (400 → 250 out)</td><td>Output costs × 0.625: small $3.5k → $2.2k, large $18k → $11.25k</td><td><b>~$26k</b> (−83%)</td></tr>
+        <tr><td>E. D + move 20% (offline summaries) to batch at 50%</td><td>~10% off the remainder</td><td><b>~$23k</b> (−85%)</td></tr>
+      </tbody>
+    </table></div>
+    <p>Output tokens dominate once input is cached, so routing and output control matter most after caching is in place.</p>
+
+    <h3>Provisioned throughput vs pay-as-you-go: break-even</h3>
+    <div class="flow">Let  C_ptu   = provisioned cost per month (reservation)
+     C_full  = pay-as-you-go cost of the traffic that capacity serves at 100% utilisation
+     u       = expected average utilisation of the provisioned capacity
+
+Provisioned is cheaper when   u × C_full  &gt;  C_ptu     →   break-even u* = C_ptu / C_full
+
+Example: reservation $12k/mo; same capacity saturated on pay-go would cost $20k/mo
+         → u* = 60%. Diurnal traffic averaging 35% utilisation → stay on pay-go,
+           or size PTU for the night-time baseline and spill peaks to pay-go.</div>
+    <ul>
+      <li><b>Hidden value beyond price:</b> latency SLAs and no noisy-neighbour 429s. Some teams buy PTU for p99 latency, not cost.</li>
+      <li><b>Sizing:</b> throughput per unit depends on the model and on the input/output token mix (output tokens are far more expensive in capacity). Use the provider's capacity calculator with your real token distributions, then load-test.</li>
+      <li><b>Commitment:</b> Azure PTU is available hourly (expensive) or as monthly/yearly reservations. Bedrock Provisioned Throughput uses model units with 1- or 6-month commitments (no-commit is available for some custom models). Vertex Provisioned Throughput is bought in GSUs on term subscriptions. Exact terms change, so verify before quoting numbers.</li>
+    </ul>
+
+    <h3>Budgets, alerts and showback</h3>
+    <ul>
+      <li>Cloud budgets with alerts at 50/80/100% (AWS Budgets + Cost Anomaly Detection, Azure Cost Management budgets + anomaly alerts, GCP Billing budgets → Pub/Sub → automation). Billing data lags by hours, so also alert from <b>your own token metrics</b> in near real time.</li>
+      <li>Tag/label every resource (<code>team</code>, <code>env</code>, <code>product</code>, <code>tenant</code> where possible). Azure OpenAI and Bedrock costs can be split by deployment or inference profile per app. Use application inference profiles on Bedrock for cost allocation tags.</li>
+      <li><b>Showback</b> (report cost per team/tenant) first, <b>chargeback</b> later. Publish unit economics: $ per conversation, $ per resolved ticket, $ per 1k documents ingested.</li>
+      <li>Hard stops: per-tenant monthly token caps at the gateway, per-agent-run $ caps, and a kill switch for runaway jobs.</li>
+    </ul>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"I manage AI cost as unit economics: dollars per resolved conversation, not the total bill. The big levers in order are routing to the smallest model that passes evals, prompt caching with a cache-friendly prompt layout, output-token control, and batch for anything offline. Provisioned throughput only makes sense above the break-even utilisation, and real-time token metrics catch spikes hours before the billing export does."</p></div>
+  </section>
+
+  <section>
+    <h2>Real-time monitoring and logging</h2>
+    <h3>Frameworks: golden signals, RED, USE</h3>
+    <div class="grid">
+      <div class="card"><h4>Four golden signals (Google SRE)</h4><p>Latency, traffic, errors, saturation. Apply them to every user-facing service.</p></div>
+      <div class="card"><h4>RED (request-driven services)</h4><p>Rate, Errors, Duration. Use for the API, gateway, tools and retriever.</p></div>
+      <div class="card"><h4>USE (resources)</h4><p>Utilisation, Saturation, Errors. Use for GPUs (DCGM), KV cache, queues, Redis, DB connection pools.</p></div>
+    </div>
+
+    <h3>LLM-specific metrics</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Metric</th><th>Type / labels</th><th>Why</th></tr></thead>
+      <tbody>
+        <tr><td>TTFT (time to first token)</td><td>Histogram · model, route</td><td>Perceived latency for streaming. Rises with prompt length, queueing and cache misses.</td></tr>
+        <tr><td>ITL / TPOT (inter-token latency)</td><td>Histogram</td><td>Streaming smoothness. Rises with batch size and GPU contention.</td></tr>
+        <tr><td>Output tokens/s</td><td>Gauge / derived</td><td>Throughput per replica for capacity planning</td></tr>
+        <tr><td>E2E latency</td><td>Histogram · route</td><td>SLO metric, including tools and retrieval</td></tr>
+        <tr><td>Tokens per request (in / out / cached / reasoning)</td><td>Histogram · model, feature</td><td>Prompt bloat and verbose-output regressions</td></tr>
+        <tr><td>Cost per request</td><td>Counter of $ · model, feature, tenant tier</td><td>Real-time spend. Spikes show up before the bill.</td></tr>
+        <tr><td>Cache hit rate (prompt, exact, semantic)</td><td>Ratio</td><td>Cost and TTFT. A sudden drop means the prompt prefix changed.</td></tr>
+        <tr><td>Provider 429 / 5xx rate, retries, fallbacks taken, breaker state</td><td>Counter · provider, deployment</td><td>Quota exhaustion and provider incidents</td></tr>
+        <tr><td>Tool-call error rate, steps per agent run</td><td>Counter / histogram · tool</td><td>Broken integrations and loops</td></tr>
+        <tr><td>Guardrail block rate, refusal rate</td><td>Counter · category</td><td>Attacks, an over-strict filter, or model behaviour change after an upgrade</td></tr>
+        <tr><td>Empty / low-score retrieval rate</td><td>Counter · index, tenant tier</td><td>Ingestion failures, ACL bugs, embedding-model mismatch</td></tr>
+        <tr><td>Structured-output parse failure rate, <code>finish_reason=length</code> rate</td><td>Counter</td><td>Schema drift and truncation</td></tr>
+        <tr><td>User feedback (thumbs down) rate, online eval scores</td><td>Ratio</td><td>Quality, the metric that actually matters</td></tr>
+      </tbody>
+    </table></div>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Average latency is meaningless for LLMs: response lengths vary 100×. Track p50/p95/p99 of TTFT and of latency normalised per output token, and segment by model and route. A p95 regression can simply mean users started asking for longer answers.</p></div>
+
+    <h3>Prometheus + Grafana instrumentation</h3>
+    <pre><code class="language-python">from prometheus_client import Counter, Histogram, Gauge, make_asgi_app
+from fastapi import FastAPI
+
+TTFT = Histogram("llm_ttft_seconds", "Time to first token", ["model", "route"],
+                 buckets=(.1, .25, .5, 1, 2, 4, 8, 16, 32))
+TOKENS = Counter("llm_tokens_total", "Tokens", ["model", "kind"])   # kind=in|out|cached
+COST = Counter("llm_cost_usd_total", "Spend in USD", ["model", "feature"])
+ERRORS = Counter("llm_errors_total", "Provider errors", ["provider", "code"])
+INFLIGHT = Gauge("llm_inflight_streams", "Active streams")
+
+app = FastAPI()
+app.mount("/metrics", make_asgi_app())       # scraped by Prometheus / managed Prometheus
+
+async def stream_chat(model, route, messages):
+    INFLIGHT.inc(); t0 = time.perf_counter(); first = True
+    try:
+        async for chunk in provider_stream(model, messages):
+            if first:
+                TTFT.labels(model, route).observe(time.perf_counter() - t0); first = False
+            yield chunk
+    finally:
+        INFLIGHT.dec()</code></pre>
+    <p>With OpenTelemetry instead (one SDK for traces + metrics + logs, exported via OTLP to any backend), use the GenAI semantic-convention metric names where they exist, for example <code>gen_ai.client.token.usage</code> and <code>gen_ai.client.operation.duration</code> (still marked experimental; names may change):</p>
+    <pre><code class="language-python">from opentelemetry import metrics
+meter = metrics.get_meter("chat-api")
+token_usage = meter.create_histogram("gen_ai.client.token.usage", unit="{token}")
+op_duration = meter.create_histogram("gen_ai.client.operation.duration", unit="s")
+
+token_usage.record(usage.prompt_tokens, {"gen_ai.request.model": model,
+                                         "gen_ai.token.type": "input"})
+token_usage.record(usage.completion_tokens, {"gen_ai.request.model": model,
+                                             "gen_ai.token.type": "output"})</code></pre>
+    <div class="callout tip"><span class="label">Tip</span><p><b>vLLM</b> exposes Prometheus metrics at <code>/metrics</code>: <code>vllm:num_requests_running</code>, <code>vllm:num_requests_waiting</code>, KV-cache usage (<code>vllm:gpu_cache_usage_perc</code> in older versions, <code>vllm:kv_cache_usage_perc</code> in the V1 engine), <code>vllm:time_to_first_token_seconds</code>, inter-token latency histograms, <code>vllm:prompt_tokens_total</code>, <code>vllm:generation_tokens_total</code>, prefix-cache hit counters, and preemption counts. Names shift between versions, so pin and check. Pair them with DCGM exporter GPU metrics. Grafana has community dashboards for both.</p></div>
+
+    <h3>Structured JSON logging with correlation IDs</h3>
+    <pre><code class="language-python">import structlog, uuid
+from opentelemetry import trace
+from structlog.contextvars import bind_contextvars, clear_contextvars
+
+def add_trace_ids(_, __, event):
+    ctx = trace.get_current_span().get_span_context()
+    if ctx.is_valid:
+        event["trace_id"] = format(ctx.trace_id, "032x")
+        event["span_id"] = format(ctx.span_id, "016x")
+    return event
+
+structlog.configure(processors=[
+    structlog.contextvars.merge_contextvars,      # request-scoped fields
+    add_trace_ids, redact_pii,                     # redact BEFORE render
+    structlog.processors.add_log_level,
+    structlog.processors.TimeStamper(fmt="iso"),
+    structlog.processors.JSONRenderer(),
+])
+log = structlog.get_logger()
+
+@app.middleware("http")
+async def correlate(request, call_next):
+    clear_contextvars()
+    bind_contextvars(request_id=request.headers.get("x-request-id", str(uuid.uuid4())),
+                     tenant=request.state.tenant, route=request.url.path)
+    return await call_next(request)
+
+log.info("llm_call", model=model, prompt_version="support-v14", in_tok=812,
+         out_tok=230, cached_tok=600, ttft_ms=420, cost_usd=0.0041, finish="stop")</code></pre>
+    <ul>
+      <li><b>contextvars</b> are per-asyncio-task, so request fields propagate through <code>await</code> chains without passing a logger around (unlike thread-locals).</li>
+      <li>Log <i>events with fields</i>, not f-strings. Keep keys stable (<code>model</code>, <code>prompt_version</code>, <code>tenant</code>, <code>trace_id</code>) so Log Analytics KQL / CloudWatch Logs Insights / Cloud Logging queries work.</li>
+      <li>Put <code>trace_id</code> in logs <i>and</i> metrics exemplars so you can jump from a Grafana latency spike to the trace and then to the logs.</li>
+    </ul>
+
+    <h3>Redaction, sampling and retention cost</h3>
+    <ul>
+      <li><b>Prompts and completions are the most sensitive data you hold.</b> Default to metadata-only logs (tokens, model, latency, ids). Store full prompt/response bodies in the tracing tool (topic 6) with access control, PII redaction (Presidio), a retention limit, and opt-out for regulated tenants.</li>
+      <li><b>Sampling:</b> keep 100% of errors, slow requests and flagged/negative-feedback traces. Head-sample 1–10% of successes, or use tail-based sampling in the OTel Collector (decide after the trace completes).</li>
+      <li><b>Cost:</b> log ingest is priced per GB (roughly $0.50/GB on CloudWatch Logs and Cloud Logging, more on Log Analytics analytics tier; varies by region and tier). A 10 KB prompt logged on every one of 10M requests is ~100 GB/month per field. Use cheaper tiers (Log Analytics Basic/Auxiliary logs, CloudWatch Infrequent Access, Cloud Logging sinks to GCS/BigQuery), short hot retention (7–30 days) and an archive to object storage.</li>
+      <li>Never log API keys, auth headers, or full retrieved documents with restricted ACLs.</li>
+    </ul>
+
+    <h3>Cloud-native observability stacks</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Capability</th><th>AWS</th><th>Azure</th><th>GCP</th></tr></thead>
+      <tbody>
+        <tr><td>Metrics</td><td>CloudWatch metrics, Amazon Managed Service for Prometheus, Managed Grafana</td><td>Azure Monitor metrics, Managed Prometheus, Azure Managed Grafana</td><td>Cloud Monitoring, Managed Service for Prometheus</td></tr>
+        <tr><td>Logs</td><td>CloudWatch Logs (+ Logs Insights)</td><td>Log Analytics workspace (KQL)</td><td>Cloud Logging (+ Log Analytics on BigQuery)</td></tr>
+        <tr><td>Traces / APM</td><td>X-Ray, CloudWatch Application Signals. AWS steers new instrumentation to ADOT / OpenTelemetry.</td><td>Application Insights (workspace-based). <code>azure-monitor-opentelemetry</code> distro with <code>configure_azure_monitor()</code>.</td><td>Cloud Trace (OTLP ingestion)</td></tr>
+        <tr><td>Gen AI-specific</td><td>Bedrock invocation logging (to S3/CloudWatch), CloudWatch GenAI observability for AgentCore</td><td>Azure OpenAI diagnostic settings, Foundry tracing and evaluation</td><td>Vertex AI request-response logging, Gemini monitoring dashboards</td></tr>
+        <tr><td>Alerting</td><td>CloudWatch alarms → SNS → PagerDuty/Opsgenie</td><td>Azure Monitor alerts + action groups</td><td>Cloud Monitoring alerting policies, SLO monitoring</td></tr>
+      </tbody>
+    </table></div>
+    <p><b>Sentry</b> (or similar) handles exceptions and release health: stack traces with local variables, grouping and regressions per release. It complements metrics and traces and doesn't replace them. Scrub PII in <code>before_send</code>, and don't attach prompts by default.</p>
+
+    <h3>Dashboard layout</h3>
+    <div class="flow">Row 1  SLO tiles: availability, p95 TTFT, p95 E2E, error-budget remaining, current burn rate
+Row 2  Traffic &amp; errors (RED): RPS by route · 4xx/5xx · provider 429/5xx by deployment · fallbacks taken · breaker state
+Row 3  LLM latency: TTFT p50/p95/p99 by model · ITL · tokens/s · queue wait
+Row 4  Cost: $/min (live) · $/request by feature · tokens in/out/cached · cache hit rate · top tenants (from warehouse)
+Row 5  Quality &amp; safety: thumbs-down rate · online eval score · guardrail blocks · refusals · empty retrieval · parse failures
+Row 6  Saturation (USE): in-flight streams · queue depth/age · GPU util/KV-cache · Redis/DB pool · quota headroom (TPM)
+Annotations: deploys, prompt-version changes, model-version changes, feature flags</div>
+
+    <h3>SLOs, error budgets and burn-rate alerts</h3>
+    <ul>
+      <li><b>SLI examples:</b> availability = non-5xx (excluding client errors and policy blocks) / total. Latency = % of requests with TTFT &lt; 2 s. Quality SLI = % of sampled responses passing the online judge, or thumbs-down rate below X.</li>
+      <li><b>Error budget:</b> 99.9% over 30 days = 43.2 minutes of full outage-equivalent. 99.5% = 3.6 h. While budget remains, ship. When it's exhausted, freeze risky changes (prompt/model swaps included).</li>
+      <li><b>Burn rate</b> = observed error rate / allowed error rate. Multi-window, multi-burn-rate alerts (Google SRE workbook) give fast detection with few false pages:</li>
+    </ul>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Severity</th><th>Burn rate</th><th>Long window</th><th>Short window</th><th>Budget consumed</th></tr></thead>
+      <tbody>
+        <tr><td>Page</td><td>14.4×</td><td>1 h</td><td>5 min</td><td>2% in 1 h</td></tr>
+        <tr><td>Page</td><td>6×</td><td>6 h</td><td>30 min</td><td>5% in 6 h</td></tr>
+        <tr><td>Ticket</td><td>1×</td><td>3 days</td><td>6 h</td><td>10% in 3 days</td></tr>
+      </tbody>
+    </table></div>
+    <pre><code># PromQL: 99.9% availability SLO, fast-burn page (both windows must fire)
+(
+  sum(rate(http_requests_total{route="/chat",code=~"5.."}[1h]))
+/ sum(rate(http_requests_total{route="/chat"}[1h]))
+) &gt; (14.4 * 0.001)
+and
+(
+  sum(rate(http_requests_total{route="/chat",code=~"5.."}[5m]))
+/ sum(rate(http_requests_total{route="/chat"}[5m]))
+) &gt; (14.4 * 0.001)</code></pre>
+
+    <h3>Alert fatigue and on-call runbooks</h3>
+    <ul>
+      <li>Page only on <b>user-visible symptoms</b> (SLO burn, cost burn above $X/hour, a safety incident). Causes (GPU at 95%, one pod restart) go to dashboards or tickets.</li>
+      <li>Every page links a <b>runbook</b>: what it means, the dashboard, the first 3 checks, mitigations (flip fallback, lower max_tokens, disable a feature flag, roll back the prompt version), and the escalation path.</li>
+      <li>Deduplicate and group alerts by service, route low-urgency alerts to business hours, review noisy alerts every sprint (delete or fix), and track pages per on-call shift.</li>
+      <li>For provider incidents, subscribe to the provider status pages and Azure Service Health / AWS Health / Google Cloud Service Health, and correlate them with your own 5xx rate per deployment.</li>
+    </ul>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"Besides RED and USE, I monitor TTFT, inter-token latency, tokens and dollars per request, cache hit rate, 429 and fallback rates, tool errors, refusals and empty-retrieval rate. Logs are structured JSON correlated by trace ID through contextvars, with prompts redacted and successes sampled. We page only on multi-window SLO burn and cost burn, and every page has a runbook."</p></div>
+  </section>
+
+  <section>
+    <h2>Debugging AI models and APIs in production</h2>
+    <h3>Trace-driven debugging workflow</h3>
+    <div class="flow">1. FIND      user report / alert / low-feedback ─► request_id ─► trace (Langfuse/LangSmith/App Insights/X-Ray)
+2. INSPECT   spans: retrieval (which chunks, scores) · prompt as sent · model + snapshot · params · tool I/O · guardrails
+3. REPLAY    same prompt_version + model snapshot + temperature/seed + retrieved context (frozen) ─► reproduce?
+             ├─ deterministic failure  → bug in prompt/retrieval/tool/parsing
+             └─ intermittent          → sample N=20 at same settings, measure failure rate
+4. ISOLATE   swap one variable at a time: context, model, prompt, tool output (notebook / playground)
+5. FIX       prompt / retriever / chunking / tool schema / guardrail / routing rule
+6. LOCK IN   add case to golden eval set ─► CI gate (topic 6) ─► canary ─► watch online metrics</div>
+    <div class="callout tip"><span class="label">Tip</span><p>You can only replay if you logged enough: <b>prompt template version, exact model version/snapshot (not an alias like <code>latest</code>), all sampling params, retrieved chunk ids + index version, tool outputs, and feature flags</b>. Pin model snapshots in production so the provider can't change behaviour under you without a deploy.</p></div>
+
+    <h3>Drift and quality monitoring</h3>
+    <ul>
+      <li><b>Online evals:</b> run an LLM judge (faithfulness, relevance, policy) asynchronously on a 1–5% sample of production traces, and chart the scores per model and prompt version (topic 6 covers judge design).</li>
+      <li><b>User feedback:</b> thumbs up/down, regenerate clicks, copy events, escalation-to-human rate, and conversation abandonment. These are implicit signals that cost nothing to collect.</li>
+      <li><b>Input drift:</b> embed incoming queries and monitor centroid distance or cluster share against a baseline window. New clusters mean new intents your prompts and evals don't cover. Watch language mix, query length and the out-of-scope rate too.</li>
+      <li><b>Retrieval drift:</b> mean top-k similarity, empty-retrieval rate and document freshness per index. A drop often means an ingestion pipeline silently failed.</li>
+      <li><b>Output drift:</b> response length, refusal rate, format-violation rate, and language. These jump after provider model updates.</li>
+    </ul>
+
+    <h3>Common incidents playbook</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Incident</th><th>Likely causes</th><th>First checks</th><th>Mitigation</th></tr></thead>
+      <tbody>
+        <tr><td>Latency spike (p95 TTFT)</td><td>Provider degradation, prompt grew (more chunks/history), prompt-cache miss, queueing at quota, reasoning model with a high effort setting, GPU saturation</td><td>TTFT by model/deployment, input-token histogram, cache hit rate, queue wait, provider status</td><td>Fail over the deployment, trim context, restore the cacheable prefix, lower reasoning effort, scale GPU pool</td></tr>
+        <tr><td>429 storm</td><td>Traffic peak, a new feature or tenant without limits, retry amplification, max_tokens set too high, quota reduced</td><td>429s per deployment, retries per request, top tenants by TPM, requested vs actual tokens</td><td>Shed low-priority work, spread across deployments/regions, cap retries, per-tenant limits, move offline work to batch, request quota</td></tr>
+        <tr><td>Cost spike</td><td>Agent loop, prompt change broke caching, routing rule sent everything to the large model, verbose output, abuse/scraping, retry storm</td><td>$/min by feature/model/tenant, tokens per request, steps per run, cache hit ratio, deploy annotations</td><td>Kill switch / budget cap, roll back prompt or routing, rate-limit the abusive tenant, step limits</td></tr>
+        <tr><td>Hallucination regression after a model update</td><td>Alias moved to a new snapshot, the new model follows the system prompt differently, tool-calling changes</td><td>Online eval scores and thumbs-down per model version, diff outputs on the golden set</td><td>Pin the previous snapshot, re-tune prompts, add the failures to evals, gate future upgrades</td></tr>
+        <tr><td>Stuck / looping agent</td><td>Tool error the model keeps retrying, ambiguous stop condition, schema mismatch</td><td>Steps-per-run histogram, repeated (tool, args) in traces</td><td>Recursion limit, loop detection, structured tool errors, per-run $ cap (topic 6)</td></tr>
+        <tr><td>Empty / poor retrieval</td><td>Ingestion job failed, embedding model changed without reindex, ACL/tenant filter bug, index alias pointing at an empty index</td><td>Empty-retrieval rate per index/tenant, index doc counts, embedding model id in index metadata, ingestion DLQ</td><td>Repoint the alias to the last good index, reindex, fix the filter. Answer "I don't know" rather than hallucinate.</td></tr>
+        <tr><td>Truncated / broken JSON outputs</td><td><code>finish_reason=length</code>, schema too complex, model change</td><td>Parse-failure rate, finish_reason distribution</td><td>Raise max_tokens for that route, use structured outputs / constrained decoding, repair-retry once</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
+  <section>
+    <h2>Interview Q&amp;A</h2>
+
+    <details class="qa"><summary>Our LLM costs doubled overnight. Walk me through what you do. <span class="tag senior">Scenario</span></summary>
+      <div class="answer"><p>First stop the bleeding if the rate is dangerous: per-tenant/feature budget caps or a kill switch at the gateway. Then slice the real-time cost metric by feature, model, tenant and deployment to find where the delta is, and line it up against deploy annotations (prompt version, routing rules, model version). Decompose the cost: did <b>request count</b> rise (abuse, a retry storm, a client bug in a loop), <b>tokens per request</b> rise (context bloat, verbose output, a larger reasoning budget), or <b>price per token</b> rise (routing sent traffic to the large model, prompt-cache hit rate collapsed because someone put a timestamp at the top of the system prompt)? Check agent steps-per-run for loops. Fix by rolling back the offending change, then add alerts on $/hour burn and cache-hit ratio, and add a cost assertion to the CI eval gate (tokens per golden case).</p></div>
+    </details>
+
+    <details class="qa"><summary>After a model upgrade, p95 latency went up 3x. How do you diagnose it? <span class="tag senior">Scenario</span></summary>
+      <div class="answer"><p>Split latency into TTFT, inter-token latency and output length. That tells you whether it's queueing/prefill, decoding speed, or simply longer answers. Common causes: the new model is a reasoning model (hidden thinking tokens before the first visible token) or has a higher default effort; it's more verbose (output tokens/request up); the prompt-cache prefix was invalidated (cache is per model, so you start cold); the new model has a lower TPM quota and you're queueing on 429s; or the new deployment is in a busier region. Compare old vs new on the same golden prompts in a load test. Mitigations: set reasoning effort / thinking budget explicitly, tighten max_tokens and the answer format, warm the cache, raise quota or use a global deployment, or route latency-sensitive routes to the old or a smaller model. Roll forward only once p95 is within the SLO. This is why model upgrades go through canary with latency gates, not just quality gates.</p></div>
+    </details>
+
+    <details class="qa"><summary>Our primary cloud region (or the model provider in it) goes down. What happens in your design? <span class="tag senior">Scenario</span></summary>
+      <div class="answer"><p>Two layers. <b>Model layer:</b> the gateway's per-deployment circuit breaker opens within seconds and traffic shifts to the same model in another region (Azure Global/Data Zone deployment, Bedrock cross-region inference profile, Vertex global endpoint), then to an evaluated alternate provider, then to a smaller model or a cached/retrieval-only answer. That covers most real "outages" with no app failover. <b>App layer</b> (true region loss): with warm standby, Front Door / Route 53 / the global LB fails over on health checks. State is already replicated (DynamoDB global tables / Cosmos DB / multi-region Firestore), the vector index is either replicated or rebuildable from object storage, and model quota is pre-provisioned in the DR region. The RTO/RPO targets decide between warm standby and active-active. We rehearse it with game days. Data residency constrains which regions are legal fallbacks, so that's decided up front, not during the incident.</p></div>
+    </details>
+
+    <details class="qa"><summary>We're getting 429 storms at peak. What's your strategy? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><ul>
+        <li>Measure: 429 by deployment, retries per request, requested vs actual tokens, top consumers by TPM.</li>
+        <li>Stop self-harm: one retry layer, jittered backoff honouring <code>Retry-After</code>, retry budget, breaker per deployment.</li>
+        <li>Add capacity: spread across deployments/regions via the gateway, use global/cross-region offerings, request quota, add provisioned throughput for baseline traffic with spillover.</li>
+        <li>Reduce demand: lower <code>max_tokens</code> (it counts against quota), prompt caching, route easy requests to smaller models (separate quota), move offline work to batch.</li>
+        <li>Prioritise: per-tenant token buckets, shed free/batch tiers first, queue non-interactive requests.</li>
+      </ul></div>
+    </details>
+
+    <details class="qa"><summary>Which errors do you retry, and how? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>Retry transient ones: 408, 429, 500, 502, 503, 504, provider "overloaded" (Anthropic 529), connection errors and timeouts. Don't retry 400 (including context-length exceeded), 401/403, 404, 422 or content-filter blocks, because they will fail identically. Fix the request instead (for example, trim context on context-length errors). Use capped exponential backoff with full jitter (random between 0 and min(cap, base × 2^n)) so clients don't retry in sync, honour <code>Retry-After</code>, stop after 3–4 attempts or a total deadline, and only retry idempotent or idempotency-keyed operations. In Python, tenacity with <code>retry_if_exception</code>, <code>wait_random_exponential</code> and <code>stop_after_attempt | stop_after_delay</code>, and turn off the SDK's built-in retries if you add your own.</p></div>
+    </details>
+
+    <details class="qa"><summary>Why do idempotency keys matter in an agentic system? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>At-least-once delivery is the norm: queues redeliver, clients retry after a dropped stream, and checkpointed agents resume a step after a crash. Without idempotency, a retried "issue refund" tool call executes twice. Each side-effecting tool gets a key derived from <code>run_id + step + tool + hash(args)</code>, stored with a conditional write (DynamoDB <code>attribute_not_exists</code>, Redis <code>SET NX</code>) and passed to downstream APIs that support keys. A duplicate returns the recorded result. At the API edge, an <code>Idempotency-Key</code> header lets you return the cached response to a client retry instead of paying for a second generation.</p></div>
+    </details>
+
+    <details class="qa"><summary>Lambda vs Fargate vs EKS (or Functions vs Container Apps vs AKS, Cloud Run vs GKE) for an agent API? <span class="tag">Architect</span></summary>
+      <div class="answer"><p>Agent APIs are I/O-bound, long-lived and streaming. Lambda's model of one request per execution environment means you pay for idle wait on every concurrent request, there's a 15-minute cap, and API Gateway's default 29 s integration timeout gets in the way. It's fine for glue, webhooks and small tools. Serverless containers (Fargate, Container Apps, Cloud Run) are the default: high per-instance concurrency with async Python, autoscaling, little ops, and scale to zero on Container Apps and Cloud Run. Kubernetes (EKS/AKS/GKE) is justified when you self-host GPUs, need KEDA/Karpenter-level control, or run a multi-team platform with a service mesh. Whatever the compute, long runs go to queue-backed workers with checkpointed state.</p></div>
+    </details>
+
+    <details class="qa"><summary>How do you run agent jobs that take 10–30 minutes? <span class="tag">Architect</span></summary>
+      <div class="answer"><p>Don't hold an HTTP request open. <code>POST /runs</code> returns 202 + <code>run_id</code>, the job goes on SQS / Service Bus / Pub/Sub (or a durable workflow: Step Functions, Durable Functions, Temporal), and workers scale on queue depth via KEDA or Container Apps scale rules. The agent checkpoints state after every step (LangGraph checkpointer on Postgres/Redis/Cosmos DB), so a preempted worker resumes rather than restarts. Lock visibility is extended with heartbeats, poison messages go to a DLQ, side effects are idempotent, and there are per-run step and $ limits. The client gets progress over SSE or webhooks. Human-in-the-loop pauses are just a persisted state waiting for an event.</p></div>
+    </details>
+
+    <details class="qa"><summary>When would you buy provisioned throughput (PTU / Bedrock PT / Vertex PT)? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>When sustained utilisation of the reserved capacity exceeds the break-even point, u* = reservation cost ÷ pay-go cost of that capacity at full use, or when you need predictable latency and freedom from shared-pool 429s for a critical workload. I'd size it from real token distributions (output-heavy traffic consumes much more capacity), cover the steady baseline (often the overnight trough or business-hours floor) with provisioned capacity, and spill peaks to pay-as-you-go. Then I'd load-test, watch utilisation weekly and only commit to a longer term once the traffic shape is stable. Spiky, early-stage or unpredictable workloads stay on pay-go plus batch.</p></div>
+    </details>
+
+    <details class="qa"><summary>Would you add a semantic cache? What are the risks? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>Only for narrow, repetitive, non-personalised intents (FAQ, policy questions), and after an exact-match cache plus provider prompt caching, which are risk-free. Risks: false hits on semantically close but materially different queries (different entity, number, negation), cross-tenant or cross-permission leakage, stale answers after documents change, and a single bad cached answer being served at scale. Controls: partition keys by tenant + ACL + prompt version + model, tune a strict similarity threshold on labelled pairs, exclude tool-using or personalised requests, use TTLs plus invalidation on reindex, and monitor sampled cache hits with an LLM judge. Measure the real hit rate before building it. It's often 10–20%, which may not justify the risk.</p></div>
+    </details>
+
+    <details class="qa"><summary>Liveness vs readiness vs startup probes for an LLM service. What goes wrong? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>Liveness asks whether to restart the process. It must be cheap and local. If it calls the LLM provider, a provider outage restarts all pods in a loop. Readiness asks whether to send traffic. Go unready during warm-up, model load and shutdown drain. For shared external dependencies, degrade instead, otherwise every replica goes unready together and you take a full outage. A startup probe covers multi-minute weight loading so liveness doesn't kill the pod mid-load. Also set <code>terminationGracePeriodSeconds</code> long enough for in-flight streams to finish on SIGTERM, and preStop hooks so the load balancer deregisters first.</p></div>
+    </details>
+
+    <details class="qa"><summary>How do you define SLOs for an LLM API and alert on them? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>Pick SLIs users feel: availability (non-5xx excluding policy blocks), TTFT under a threshold (for example 95% &lt; 2 s, because streaming makes TTFT the perceived latency), E2E completion for non-streaming routes, and a quality SLI from online evals or thumbs-down rate. Set targets per route (chat vs batch). The error budget (99.9% over 30 d ≈ 43 min) governs release velocity, including prompt and model changes. Alert with multi-window burn rates: 14.4× over 1 h confirmed by 5 min pages, 6× over 6 h / 30 min pages, 1× over 3 d / 6 h opens a ticket. Separately, a cost-burn alert ($/hour against budget) belongs in the paging set, because a runaway agent is an incident too.</p></div>
+    </details>
+
+    <details class="qa"><summary>What would be on your production dashboard for a Gen AI platform? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>Top row: SLO status and burn rate. Then RED by route and provider (RPS, 4xx/5xx, 429s, fallbacks, breaker state). LLM latency (TTFT and ITL percentiles by model, tokens/s). Cost (live $/min, $/request by feature, tokens in/out/cached, cache hit rate). Quality and safety (thumbs-down, online eval scores, guardrail blocks, refusals, empty retrieval, parse failures). Saturation (in-flight streams, queue depth and age, GPU/KV cache, DB pools, TPM headroom). Every panel has deploy, prompt-version and model-version annotations, and exemplars link to traces.</p></div>
+    </details>
+
+    <details class="qa"><summary>Should we log prompts and responses? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>Log metadata always: ids, model, prompt version, token counts, latency, cost, finish reason. Handle bodies deliberately. Store them in the tracing system with RBAC, PII redaction (Presidio) before persistence, per-tenant opt-out (regulated customers, zero-retention contracts), retention limits and audit. Sample successes, keep errors and negative feedback in full. Don't send bodies to general-purpose log pipelines: they're the most sensitive data you hold and the most expensive to ingest. A 10 KB body on 10M requests is ~100 GB/month per field. Use tiered retention (hot 7–30 days, archive to object storage) and cheaper log tiers.</p></div>
+    </details>
+
+    <details class="qa"><summary>A stream fails halfway through. How should the system behave? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>The HTTP status is already 200, so errors must be signalled in-band: an SSE <code>event: error</code> with a code, and an explicit terminal <code>done</code> event on success so the client can tell truncation from completion. Server-side, record partial usage for billing, mark the trace as truncated and increment a metric. Product choices: show partial text with a "retry/continue" action (simplest, honest), or transparently continue on a fallback model by passing the partial assistant text as a prefix (works with prefill-capable APIs but risks style and logic discontinuity). Make retries idempotent with a client request id. Also handle the reverse case: on client disconnect, cancel the upstream call so you stop paying for tokens.</p></div>
+    </details>
+
+    <details class="qa"><summary>Quality complaints spike after the provider updated the model behind an alias. What now? <span class="tag senior">Scenario</span></summary>
+      <div class="answer"><p>Confirm with data: online eval scores, thumbs-down rate, refusal rate, output length and parse failures, segmented by the exact model version from the response metadata. Short term, pin the previous dated snapshot if it's still available, or switch to the fallback model in the chain. Then take failing traces, replay them on both versions with the same prompt version and frozen context, and add them to the golden set. Re-tune the prompt for the new model and pass the CI eval gate before re-promoting. Root fix: never run production on floating aliases. Treat model versions like dependencies, upgraded via canary with quality, latency and cost gates, and track provider deprecation dates.</p></div>
+    </details>
+
+    <details class="qa"><summary>Retrieval started returning nothing for some tenants. How do you debug it? <span class="tag">Scenario</span></summary>
+      <div class="answer"><p>Check the empty-retrieval rate by tenant and index to scope it. Is it one tenant, one index or all? Then look at recent changes. Ingestion: did the pipeline fail (DLQ, job errors, document counts per tenant)? Index: does the alias point to a new, partially built index? Embeddings: did the query-side embedding model change without a reindex (vectors from different models aren't comparable, so the index metadata should record the embedding model id)? Filters: did a tenant/ACL filter change or a group-sync job break? Replay a failing query from the trace with and without filters to isolate it. Mitigate by repointing the alias to the last good index and returning "no relevant documents" rather than letting the model answer ungrounded. Prevent it with index-level smoke queries after each build and alerts on empty-retrieval rate.</p></div>
+    </details>
+
+    <details class="qa"><summary>What RTO/RPO would you propose for a RAG platform, and what's tricky about DR for it? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>It depends on business criticality. A typical internal assistant gets something like RTO 1–4 h and RPO 15–60 min with warm standby. A customer-facing, revenue-critical one might need active-active. The tricky parts are the stateful AI pieces. The vector index: replicate it (managed multi-region where supported) or rebuild it, and full re-embedding can take hours and cost real money, so keep embeddings in object storage to re-upsert without recomputing. Model quota must exist in the DR region (you can't get it at incident time). Data residency limits valid regions. Prompt registry, feature flags and secrets must be replicated too. Conversation state needs a replicated DB with a conflict policy. Test with an actual failover drill and measure the RTO you really get.</p></div>
+    </details>
+
+    <details class="qa"><summary>Should a self-hosted model scale to zero? How do you handle cold starts? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>Scale to zero saves the most on GPUs, but a cold start is node provisioning + multi-GB image pull + weight load + warm-up, often minutes. That's acceptable for batch, eval, internal and dev endpoints, not for interactive SLOs. For user-facing traffic keep a warm minimum (scheduled: higher in business hours, zero overnight), pre-pull images, cache weights on local NVMe, use quantised or smaller models that load faster, and pre-scale before known peaks. While a pool warms, queue requests or route to a managed API fallback. Serverless GPU offerings (Cloud Run GPU, Container Apps serverless GPU) shorten but don't remove cold starts.</p></div>
+    </details>
+
+    <details class="qa"><summary>How do retries and circuit breakers interact, and what is a retry storm? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>Retries handle brief, independent failures. Circuit breakers handle sustained failure, stopping calls entirely so the dependency can recover and callers fail fast to a fallback. Without a breaker, retries during an outage multiply load (retries at 3 layers → up to 64× traffic) exactly when the dependency is weakest, which is a retry storm. Rules: retry at one layer, add jitter so retries are spread out, use a retry budget, let the breaker short-circuit retries when open, and count only infrastructure failures (429/5xx/timeouts) toward tripping, not 400s. Breakers are scoped per deployment, so one bad region doesn't block healthy ones. In half-open state, send a few probes before closing.</p></div>
+    </details>
+
+    <details class="qa"><summary>Would you run inference on spot / preemptible GPUs? <span class="tag">Architect</span></summary>
+      <div class="answer"><p>Yes for batch embedding, offline evals, fine-tuning with frequent checkpoints, and stateless inference replicas <i>on top of</i> an on-demand baseline. Discounts are typically 60–90%. Not as the only capacity for interactive traffic: preemption notice is about 2 minutes on AWS and about 30 s on GCP and Azure, and GPU spot capacity can disappear entirely. Design for it: diversify instance types and zones (Karpenter / node pools with fallback to on-demand), handle the termination notice by draining (flip readiness, finish or hand off streams), keep batch jobs idempotent and checkpointed, and keep weights cached so replacements start fast.</p></div>
+    </details>
+
+    <details class="qa"><summary>On-call is drowning in alerts. How do you fix it? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>Move paging to symptoms: SLO burn-rate alerts (multi-window, so brief blips don't page), cost burn and safety incidents. Demote cause-based alerts (CPU, single pod restarts, GPU at 90%) to dashboards or business-hours tickets. Group and deduplicate by service, and suppress downstream alerts when the provider status shows a known incident. Require a runbook and an owner for every paging alert, and delete any alert that hasn't led to action in a month. Track pages per shift and time-to-acknowledge as team metrics, and review them in the weekly ops review alongside postmortem action items.</p></div>
+    </details>
+  </section>
+
+  <section>
+    <h2>Last-minute cheat sheet</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Area</th><th>Must-remember</th></tr></thead>
+      <tbody>
+        <tr><td>Compute map</td><td>Lambda / Functions / Cloud Run functions (glue) · Fargate / Container Apps / Cloud Run (default API + workers) · EKS / AKS / GKE (self-hosted GPU, platform)</td></tr>
+        <tr><td>Queues</td><td>SQS (visibility timeout, DLQ, FIFO 5-min dedupe) · Service Bus (peek-lock, sessions, DLQ, dup detection) · Pub/Sub (ack ≤600 s, DLT, exactly-once option) · Cloud Tasks for rate-limited dispatch</td></tr>
+        <tr><td>State</td><td>DynamoDB global tables · Cosmos DB multi-region writes · Firestore multi-region · Redis for rate limits, cache, locks</td></tr>
+        <tr><td>Limits</td><td>Lambda 15 min · API Gateway integration timeout 29 s default · Cloud Run concurrency 80 default / 1000 max, timeout ≤ 60 min · OpenAI SDK default timeout 600 s, max_retries 2</td></tr>
+        <tr><td>Scaling signals</td><td>API: in-flight requests/streams · Workers: queue depth/age (KEDA) · GPU: waiting requests + KV-cache usage · Cap max instances to protect quota</td></tr>
+        <tr><td>Real ceiling</td><td>Provider TPM/RPM per deployment/region. max_tokens can count at admission. Use global/cross-region deployments + gateway pooling.</td></tr>
+        <tr><td>Retry</td><td>Retry 408/429/5xx/529/conn errors · not 400/401/403/404/422/content filter · full jitter · honour Retry-After · 3–4 attempts · one layer · retry budget ~10%</td></tr>
+        <tr><td>Breaker</td><td>closed → open (N failures / X% errors) → half-open probes → closed · per provider × model × region</td></tr>
+        <tr><td>Fallback chain</td><td>same model other region → other provider → smaller model → cache → retrieval-only → 503 + queue. Eval every hop.</td></tr>
+        <tr><td>Probes</td><td>liveness = local only · readiness = warm + not draining · startup = model load · grace period ≥ longest stream</td></tr>
+        <tr><td>DR</td><td>Backup/restore (h/h) · pilot light / warm standby (min/s–min) · active-active (~0/~0). Pre-provision model quota in DR region; plan vector index rebuild.</td></tr>
+        <tr><td>Cost levers</td><td>routing/cascade 40–80% · prompt caching (Anthropic read 0.1×, write 1.25×/2×; OpenAI auto ≥1024 tok) · max_tokens · context trim · batch ~50% · semantic cache (risky) · PTU above break-even u* = C_ptu / C_full · spot 60–90% off (2 min / 30 s notice)</td></tr>
+        <tr><td>LLM metrics</td><td>TTFT · ITL/TPOT · tokens/s · tokens in/out/cached per req · $/req · cache hit % · 429 % · fallback % · tool error % · guardrail block % · refusal % · empty retrieval % · finish_reason=length %</td></tr>
+        <tr><td>vLLM metrics</td><td><code>vllm:num_requests_waiting</code> · <code>num_requests_running</code> · <code>kv_cache_usage_perc</code> (older: <code>gpu_cache_usage_perc</code>) · <code>time_to_first_token_seconds</code> · <code>generation_tokens_total</code></td></tr>
+        <tr><td>Logging</td><td>structlog + contextvars (request_id, tenant, trace_id) · JSON · redact before render · keep 100% errors, sample successes · tail sampling in OTel Collector · ~$0.50/GB ingest class</td></tr>
+        <tr><td>Cloud stacks</td><td>CloudWatch + X-Ray/ADOT + Managed Prometheus/Grafana · Azure Monitor + App Insights + Log Analytics (KQL) · Cloud Monitoring + Logging + Trace · Sentry for exceptions</td></tr>
+        <tr><td>SLO math</td><td>99.9%/30 d = 43.2 min · 99.5% = 3.6 h · 99.99% = 4.3 min · burn alerts 14.4× (1 h/5 m), 6× (6 h/30 m) page; 1× (3 d/6 h) ticket</td></tr>
+        <tr><td>Debug loop</td><td>trace → replay (pinned snapshot, prompt version, params, frozen context) → isolate → fix → golden set → CI gate → canary</td></tr>
+        <tr><td>Frameworks</td><td>Golden signals: latency, traffic, errors, saturation · RED: rate, errors, duration · USE: utilisation, saturation, errors</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+</main>
+</div>
+<script src="assets/glossary.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

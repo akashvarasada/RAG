@@ -1,0 +1,830 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>10. GCP RAG &amp; Agent Architecture — Quick Revision</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-title="10. GCP RAG &amp; Agent Architecture">
+<div class="layout">
+<aside class="sidebar"></aside>
+<main>
+  <h1>GCP RAG &amp; Agent Architecture</h1>
+  <p class="subtitle">Draw-and-explain GCP reference architectures: which microservice does what in RAG ingestion, RAG serving and an ADK multi-agent insights app; porting BigQuery low-code conversational agents to ADK; the role of ADK vs the SDKs; and where latency and cost go.</p>
+
+  <div class="tldr">
+    <h3>TL;DR — 60-second recap</h3>
+    <ul>
+      <li><b>Ingestion is event-driven and async:</b> Cloud Storage → Eventarc / Pub/Sub → Cloud Run <i>jobs</i> (Document AI Layout Parser → chunk → Sensitive Data Protection redact → Vertex AI embeddings) → Vector Search or AlloyDB AI, with a doc registry (hash, ACLs, version) and a dead-letter topic.</li>
+      <li><b>Serving is a thin Cloud Run "rag-api"</b> behind Load Balancing + Cloud Armor + Apigee: Model Armor in → Memorystore cache → query embedding → hybrid Vector Search with restricts → Ranking API → Gemini streaming → Model Armor out. History in Firestore, spans in Cloud Trace.</li>
+      <li><b>Managed vs build:</b> Vertex AI Search = managed search + ACLs + connectors; RAG Engine = managed RAG pipeline with a pluggable vector backend; Vector Search / AlloyDB AI = you own chunking, fusion and filters.</li>
+      <li><b>Agent app:</b> custom web app or Gemini Enterprise → ADK root agent on Vertex AI Agent Engine (or Cloud Run) → sub-agents (insights, docs, report) → tools (BigQuery toolset / MCP Toolbox, Vertex AI Search, code execution, custom Cloud Run tools); Sessions + Memory Bank; A2A to remote agents; human approval for costly or side-effect actions.</li>
+      <li><b>ADK is the agent framework</b> (agents, multi-agent, tools, callbacks, sessions, memory, artifacts, eval, <code>adk web</code>, deploy). <b>google-genai</b> is the model SDK. <b>Vertex AI SDK</b> is the platform SDK (Agent Engine deploy, RAG Engine, eval). Agent Engine is the managed runtime.</li>
+      <li><b>Port low-code → ADK when</b> you need multi-source logic, custom reports/charts, branding, guardrails, CI evals or cost control. Keep the Conversational Analytics API as a tool (<code>ask_data_insights</code>) or replace it with your own NL→SQL plus schema retrieval.</li>
+      <li><b>SQL safety:</b> <code>WriteMode.BLOCKED</code>, end-user OAuth so row-level security applies, <code>before_tool_callback</code> that enforces SELECT-only and runs a dry run against a byte budget, plus <code>maximum_bytes_billed</code> on the job.</li>
+      <li><b>RAG latency is dominated by Gemini</b> (TTFT + output tokens); retrieval and rerank are typically 100–300 ms combined. <b>Agent turn latency</b> is 5–30 s: several LLM calls plus BigQuery execution; hide it with streamed progress events.</li>
+      <li><b>RAG cost:</b> Gemini tokens + fixed Vector Search node-hours + Ranking API usually make up ~85–90%. <b>Insights agent cost:</b> BigQuery bytes scanned can exceed LLM cost; partitioning, clustering and byte caps matter more than model choice.</li>
+      <li><b>All prices and latencies on this page are illustrative typical ranges.</b> Show the formula, then plug in current GCP pricing.</li>
+    </ul>
+  </div>
+
+  <section>
+    <h2>GCP building blocks: service → role map</h2>
+    <p>The colour of each row is the node colour used in every diagram on this page. Theory of chunking, hybrid search and reranking is in topic 3; the AWS / Azure / GCP mapping table is in topic 6. This page is about <b>which GCP microservice does which job</b>.</p>
+    <div class="legend">
+      <span class="c-user">User / front end</span>
+      <span class="c-serve">Serving / compute / API</span>
+      <span class="c-ai">Models / agents</span>
+      <span class="c-store">Data / vector / state stores</span>
+      <span class="c-ingest">Ingestion / eventing</span>
+      <span class="c-sec">Security / guardrails</span>
+      <span class="c-obs">Observability / eval</span>
+    </div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Category</th><th>Service</th><th>Role in RAG / agent apps</th><th>Note</th></tr></thead>
+      <tbody>
+        <tr><td>Ingestion</td><td><b>Cloud Storage</b></td><td>Landing zone for raw docs (<code>raw/</code>), parsed JSON (<code>parsed/</code>), and chart/report artifacts</td><td>Object finalize events drive the pipeline; lifecycle rules for cost; Object Versioning for re-index.</td></tr>
+        <tr><td>Ingestion</td><td><b>Pub/Sub</b></td><td>Decouples producers from parsers; fan-out, retries, dead-letter topic</td><td>At-least-once delivery, so make handlers idempotent (content hash).</td></tr>
+        <tr><td>Ingestion</td><td><b>Eventarc</b></td><td>Routes Cloud Storage / audit-log events to Cloud Run or Workflows</td><td>Uses Pub/Sub underneath for GCS events.</td></tr>
+        <tr><td>Serving</td><td><b>Cloud Run services</b></td><td>Stateless APIs: <code>rag-api</code>, agent gateway, custom tools (FastAPI)</td><td>Request-based autoscaling, concurrency per instance, min instances to avoid cold starts, streaming responses.</td></tr>
+        <tr><td>Ingestion</td><td><b>Cloud Run jobs</b></td><td>Batch parse / chunk / embed workers, parallel tasks</td><td>No HTTP; task count + parallelism; up to 24 h per task (check limits).</td></tr>
+        <tr><td>Ingestion</td><td><b>Workflows / Cloud Scheduler</b></td><td>Orchestrate multi-step batch (sync → parse → embed → swap index); cron for nightly re-sync and insight digests</td><td>Workflows has retries and callbacks; cheaper than running Airflow for simple DAGs.</td></tr>
+        <tr><td>Ingestion</td><td><b>Document AI Layout Parser</b></td><td>Layout-aware parsing of PDF/DOCX/HTML into structured blocks and chunks (tables, headings)</td><td>Billed per page; also the built-in parser option of Vertex AI Search and RAG Engine.</td></tr>
+        <tr><td>Models</td><td><b>Vertex AI embeddings</b></td><td><code>gemini-embedding-001</code> (multilingual, up to 3072 dims, Matryoshka truncation) or <code>text-embedding-005</code> (English/code, 768 dims)</td><td>Use task types (<code>RETRIEVAL_DOCUMENT</code> vs <code>RETRIEVAL_QUERY</code>); batch prediction for bulk ingestion.</td></tr>
+        <tr><td>Store</td><td><b>Vertex AI Vector Search</b></td><td>Managed ScaNN ANN index, dense + sparse hybrid, token / numeric restricts, streaming or batch updates</td><td>Deployed index bills node-hours even when idle. A newer collection-based / serverless generation has been rolling out (preview naming may differ; check).</td></tr>
+        <tr><td>Store</td><td><b>AlloyDB AI</b></td><td>Postgres with pgvector + ScaNN index (<code>alloydb_scann</code>), in-SQL <code>embedding()</code> via Vertex, joins with relational data, RLS</td><td>Best when data and ACLs already live in Postgres; one transactional store for chunks + metadata.</td></tr>
+        <tr><td>Store</td><td><b>Vertex AI Search</b></td><td>Managed search engine: connectors, parsing, chunking, hybrid retrieval, ranking, document ACLs, grounded answers</td><td>Fastest to production; least control. Product sits under "AI Applications" (formerly Agent Builder) in the console.</td></tr>
+        <tr><td>AI</td><td><b>Vertex AI RAG Engine</b></td><td>Managed RAG corpus: import, chunk, embed, retrieve; backend = RagManagedDb, Vector Search, Vertex AI Search, or third-party (Pinecone, Weaviate)</td><td>Middle ground between Vertex AI Search and full build. Also usable as a Gemini retrieval tool.</td></tr>
+        <tr><td>AI</td><td><b>Vertex AI Ranking API</b></td><td>Managed cross-encoder reranker (semantic-ranker models) for top-k candidates</td><td>Billed per query; cap candidates (e.g. 50).</td></tr>
+        <tr><td>AI</td><td><b>Gemini on Vertex AI</b></td><td>Generation, function calling, structured output, context caching, grounding</td><td>Flash-class for most turns, Pro-class for hard reasoning / SQL; Provisioned Throughput for guaranteed capacity.</td></tr>
+        <tr><td>Store</td><td><b>Memorystore (Redis / Valkey)</b></td><td>Exact and semantic response cache, rate-limit counters, short-lived retrieval cache</td><td>Private IP only; key on (tenant, normalised query, index version).</td></tr>
+        <tr><td>Store</td><td><b>Firestore</b></td><td>Chat sessions/history, feedback, doc registry for small corpora</td><td>Serverless, per-operation billing; TTL policies for history retention.</td></tr>
+        <tr><td>Store</td><td><b>BigQuery (+ BigQuery ML / AI functions)</b></td><td>Analytics source for insights agents; logs/eval warehouse; <code>AI.GENERATE</code>, <code>ML.GENERATE_EMBEDDING</code>, <code>VECTOR_SEARCH</code>, <code>AI.FORECAST</code> (TimesFM)</td><td>On-demand per TiB scanned or Editions slots. Some AI functions are preview; check names.</td></tr>
+        <tr><td>Security</td><td><b>Cloud Load Balancing + Cloud Armor</b></td><td>Global L7 entry, TLS, WAF rules, rate limiting, bot / DDoS protection</td><td>Use serverless NEGs to front Cloud Run.</td></tr>
+        <tr><td>Serving</td><td><b>Apigee / API Gateway</b></td><td>API keys/JWT validation, quotas per tenant, token-based quotas, analytics; Apigee can act as an LLM / AI gateway</td><td>API Gateway is cheaper and simpler; Apigee for monetisation, policies and multi-backend routing.</td></tr>
+        <tr><td>Security</td><td><b>Identity Platform / IAP</b></td><td>End-user sign-in (OIDC/SAML, customer identities) / identity-aware access for internal apps</td><td>Pass the verified user identity down to retrieval filters and BigQuery.</td></tr>
+        <tr><td>Security</td><td><b>IAM + service accounts</b></td><td>One service account per microservice, least-privilege roles</td><td>Workload identity everywhere; no key files.</td></tr>
+        <tr><td>Security</td><td><b>Secret Manager</b></td><td>Third-party API keys, OAuth client secrets, DB passwords</td><td>Mount as volume / env at deploy; rotate.</td></tr>
+        <tr><td>Security</td><td><b>VPC Service Controls + Private Service Connect</b></td><td>Service perimeter around Vertex AI, BigQuery, Cloud Storage to stop data exfiltration; private endpoints to Vertex / Vector Search / AlloyDB</td><td>Plan perimeters early; dry-run mode first.</td></tr>
+        <tr><td>Security</td><td><b>Model Armor</b></td><td>Screens prompts and responses: prompt injection / jailbreak, harmful content, sensitive data, malicious URLs</td><td>Template-based; call via API or integrated floor settings. Priced per token volume.</td></tr>
+        <tr><td>Security</td><td><b>Sensitive Data Protection (DLP)</b></td><td>Inspect / de-identify PII in docs at ingestion and in logs</td><td>Billed per GB inspected; sample or scope infoTypes to control cost.</td></tr>
+        <tr><td>Observability</td><td><b>Cloud Logging / Monitoring / Trace</b></td><td>Structured logs, SLO dashboards, alerting, OpenTelemetry traces per LLM / tool call</td><td>Logging billed per GiB ingested; route bulky prompt logs to BigQuery or exclude.</td></tr>
+        <tr><td>AI</td><td><b>Vertex AI Agent Engine</b></td><td>Managed runtime for ADK (and LangGraph, others): scaling, Sessions, Memory Bank, code execution sandbox, tracing, evaluation</td><td>Formerly "Reasoning Engine"; part of Vertex AI Agent Builder. Billed on vCPU-hours + GiB-hours, plus Sessions / Memory Bank usage.</td></tr>
+        <tr><td>AI</td><td><b>Agent Development Kit (ADK)</b></td><td>Open-source agent framework (Python, also Java/Go/TypeScript): LlmAgent, workflow agents, tools, callbacks, eval, deploy</td><td>Model-agnostic via LiteLLM, but optimised for Gemini + Vertex.</td></tr>
+        <tr><td>User</td><td><b>Gemini Enterprise</b> (formerly Google Agentspace)</td><td>End-user front end: enterprise search, chat, agent gallery; host your ADK agents for employees</td><td>Renamed in late 2025; licence per user. Registers Agent Engine agents.</td></tr>
+        <tr><td>User</td><td><b>Looker / Looker Studio</b></td><td>Governed semantic layer (LookML) and dashboards; Looker Conversational Analytics; target for generated reports</td><td>LookML gives the agent trusted metric definitions.</td></tr>
+      </tbody>
+    </table></div>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Google renames AI products often (Agent Builder → AI Applications, Agentspace → Gemini Enterprise, Dialogflow CX → Conversational Agents, Reasoning Engine → Agent Engine). In an interview, name the capability first ("managed agent runtime") and the current product second, and say you check the current name.</p></div>
+  </section>
+
+  <section>
+    <h2>Diagram A — RAG ingestion pipeline</h2>
+    <figure class="diagram">
+      <svg viewBox="0 0 1090 340" role="img" aria-label="RAG ingestion pipeline on GCP: sources to Cloud Storage, Eventarc and Pub/Sub, Cloud Run parse job with Document AI, chunk job with Sensitive Data Protection, Vertex AI embeddings, Vector Search; doc registry, dead-letter topic and scheduler">
+        <defs><marker id="arrow-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+        <rect class="zone" x="180" y="50" width="905" height="280" rx="10"/>
+        <text class="zt" x="190" y="72">Ingestion project · service perimeter</text>
+
+        <g class="node c-user"><rect x="10" y="90" width="150" height="52" rx="8"/><text class="t" x="85" y="112" text-anchor="middle">Sources</text><text class="ts" x="85" y="129" text-anchor="middle">SharePoint, Drive, D<tspan>B</tspan>s</text></g>
+        <g class="node c-ingest"><rect x="194" y="90" width="150" height="52" rx="8"/><text class="t" x="269" y="112" text-anchor="middle">Cloud Storage</text><text class="ts" x="269" y="129" text-anchor="middle">raw/ bucket</text></g>
+        <g class="node c-ingest"><rect x="378" y="90" width="150" height="52" rx="8"/><text class="t" x="453" y="112" text-anchor="middle">Eventarc + Pub/Sub</text><text class="ts" x="453" y="129" text-anchor="middle">object.finalized</text></g>
+        <g class="node c-ingest"><rect x="562" y="90" width="150" height="52" rx="8"/><text class="t" x="637" y="112" text-anchor="middle">parse job</text><text class="ts" x="637" y="129" text-anchor="middle">Run job + Document A<tspan>I</tspan></text></g>
+        <g class="node c-ingest"><rect x="746" y="90" width="150" height="52" rx="8"/><text class="t" x="821" y="112" text-anchor="middle">chunk job</text><text class="ts" x="821" y="129" text-anchor="middle">Cloud Run job</text></g>
+        <g class="node c-ai"><rect x="930" y="90" width="150" height="52" rx="8"/><text class="t" x="1005" y="112" text-anchor="middle">Vertex embeddings</text><text class="ts" x="1005" y="129" text-anchor="middle">gemini-embedding-001</text></g>
+
+        <path class="edge" d="M160 116 L194 116" marker-end="url(#arrow-a)"/><text class="el num" x="177" y="108" text-anchor="middle">1</text>
+        <path class="edge" d="M344 116 L378 116" marker-end="url(#arrow-a)"/><text class="el num" x="361" y="108" text-anchor="middle">2</text>
+        <path class="edge" d="M528 116 L562 116" marker-end="url(#arrow-a)"/><text class="el num" x="545" y="108" text-anchor="middle">3</text>
+        <path class="edge" d="M712 116 L746 116" marker-end="url(#arrow-a)"/><text class="el num" x="729" y="108" text-anchor="middle">5</text>
+        <path class="edge" d="M896 116 L930 116" marker-end="url(#arrow-a)"/><text class="el num" x="913" y="108" text-anchor="middle">7</text>
+
+        <g class="node c-ingest"><rect x="194" y="250" width="150" height="52" rx="8"/><text class="t" x="269" y="272" text-anchor="middle">Scheduler</text><text class="ts" x="269" y="289" text-anchor="middle">+ Workflows · nightly</text></g>
+        <g class="node c-ingest"><rect x="378" y="250" width="150" height="52" rx="8"/><text class="t" x="453" y="272" text-anchor="middle">Dead-letter topic</text><text class="ts" x="453" y="289" text-anchor="middle">poison docs, alerts</text></g>
+        <g class="node c-store"><rect x="562" y="250" width="150" height="52" rx="8"/><text class="t" x="637" y="272" text-anchor="middle">Doc registry</text><text class="ts" x="637" y="289" text-anchor="middle">Firestore / AlloyDB</text></g>
+        <g class="node c-sec"><rect x="746" y="250" width="150" height="52" rx="8"/><text class="t" x="821" y="272" text-anchor="middle">Sensitive Data</text><text class="ts" x="821" y="289" text-anchor="middle">Protection · redact PI<tspan>I</tspan></text></g>
+        <g class="node c-store"><rect x="930" y="250" width="150" height="52" rx="8"/><text class="t" x="1005" y="272" text-anchor="middle">Vector Search</text><text class="ts" x="1005" y="289" text-anchor="middle">or AlloyDB ScaN<tspan>N</tspan></text></g>
+
+        <path class="edge dash" d="M269 250 L269 142" marker-end="url(#arrow-a)"/><text class="el" x="263" y="200" text-anchor="end">batch pull</text>
+        <path class="edge dash" d="M453 142 L453 250" marker-end="url(#arrow-a)"/><text class="el" x="447" y="200" text-anchor="end">after N retries</text>
+        <path class="edge" d="M637 142 L637 250" marker-end="url(#arrow-a)"/><text class="el num" x="643" y="200">4</text><text class="el" x="631" y="200" text-anchor="end">hash, AC<tspan>L</tspan>, version</text>
+        <path class="edge" d="M821 142 L821 250" marker-end="url(#arrow-a)"/><text class="el num" x="827" y="200">6</text><text class="el" x="815" y="200" text-anchor="end">inspect / redact</text>
+        <path class="edge" d="M1005 142 L1005 250" marker-end="url(#arrow-a)"/><text class="el num" x="1011" y="200">8</text><text class="el" x="999" y="200" text-anchor="end">upsert + restricts</text>
+      </svg>
+      <figcaption>Diagram A. Numbered hops match the step list. Solid = main path, dashed = batch or failure path. Every worker is a Cloud Run job with its own service account inside the service perimeter.</figcaption>
+    </figure>
+
+    <h3>Step by step (and why that service)</h3>
+    <ol>
+      <li><b>Sources → Cloud Storage.</b> Connectors (or a Scheduler-triggered Workflows sync) copy documents into <code>gs://…/raw/tenant=…/</code>. Cloud Storage is cheap, durable and emits events. Keep the source ACLs as object metadata or a sidecar JSON.</li>
+      <li><b>Cloud Storage → Eventarc / Pub/Sub.</b> <code>object.finalized</code> events land on a Pub/Sub topic. Pub/Sub buffers spikes (a 50k-file backfill) and retries. After N failed deliveries, messages go to the <b>dead-letter topic</b> with an alert, so one corrupt PDF never blocks the queue.</li>
+      <li><b>Trigger the parse job.</b> Eventarc → Workflows → Cloud Run job with batched file lists (better than one container per file). Jobs scale tasks in parallel and have long timeouts.</li>
+      <li><b>Doc registry check.</b> The job computes a content hash and checks the registry (Firestore, or AlloyDB if chunks live there): unchanged → skip; changed → new version, mark old chunks for deletion. It also stores ACLs (allowed groups, tenant) that become retrieval restricts.</li>
+      <li><b>Parse → chunk.</b> Document AI Layout Parser returns layout blocks (headings, tables, lists). The chunk job builds heading-aware chunks with parent ids (topic 3 covers strategies) and writes <code>parsed/</code> JSONL to Cloud Storage for replay.</li>
+      <li><b>Sensitive Data Protection.</b> Inspect chunk text for configured infoTypes and de-identify (mask, tokenise) before anything is embedded or sent to a model, if policy requires it.</li>
+      <li><b>Embed.</b> Vertex AI embeddings with <code>task_type=RETRIEVAL_DOCUMENT</code>. Bulk backfills use batch prediction (cheaper, quota-friendly); incremental updates use online calls with backoff on 429s.</li>
+      <li><b>Upsert.</b> Vector Search <code>upsert_datapoints</code> (streaming index) with token restricts <code>tenant</code>, <code>group</code>, <code>doc_type</code> and a sparse vector for hybrid; or <code>INSERT</code> into AlloyDB with a ScaNN index. Finally mark the registry version as <i>live</i> and delete superseded datapoints.</li>
+    </ol>
+    <div class="callout tip"><span class="label">Tip</span><p>For a full re-index (new embedding model or chunking), build a <b>new index</b> in batch mode, run the golden-set eval against it, then switch the deployed index (blue/green). Never mix vectors from two embedding models in one index.</p></div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"Ingestion is an event-driven, idempotent pipeline: Cloud Storage events through Pub/Sub into Cloud Run jobs that parse with Document AI, redact with Sensitive Data Protection, embed with Vertex and upsert into Vector Search with ACL restricts. A content-hash registry makes reprocessing safe, and a dead-letter topic isolates bad files. Full re-indexes are blue/green behind an eval gate."</p></div>
+  </section>
+
+  <section>
+    <h2>Diagram B — RAG query / serving path</h2>
+    <figure class="diagram">
+      <svg viewBox="0 0 1080 420" role="img" aria-label="RAG serving path on GCP: user through load balancer with Cloud Armor and Apigee to Cloud Run rag-api, which calls Model Armor, Memorystore, query embedding, Vector Search, Ranking API, Gemini and Model Armor before streaming back; Firestore history, logging, trace and Secret Manager as side lanes">
+        <defs><marker id="arrow-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+
+        <g class="node c-user"><rect x="20" y="40" width="150" height="52" rx="8"/><text class="t" x="95" y="62" text-anchor="middle">User / web app</text><text class="ts" x="95" y="79" text-anchor="middle">signed-in token</text></g>
+        <g class="node c-sec"><rect x="230" y="40" width="150" height="52" rx="8"/><text class="t" x="305" y="62" text-anchor="middle">Load Balancer</text><text class="ts" x="305" y="79" text-anchor="middle">+ Cloud Armor · 5–20 ms</text></g>
+        <g class="node c-serve"><rect x="440" y="40" width="150" height="52" rx="8"/><text class="t" x="515" y="62" text-anchor="middle">Apigee / Gateway</text><text class="ts" x="515" y="79" text-anchor="middle">auth, quota · 5–30 ms</text></g>
+        <g class="node c-serve"><rect x="650" y="40" width="150" height="52" rx="8"/><text class="t" x="725" y="62" text-anchor="middle">rag-api</text><text class="ts" x="725" y="79" text-anchor="middle">Cloud Run · FastAPI</text></g>
+        <g class="node c-store"><rect x="900" y="40" width="150" height="52" rx="8"/><text class="t" x="975" y="62" text-anchor="middle">Firestore</text><text class="ts" x="975" y="79" text-anchor="middle">history · 5–15 ms</text></g>
+
+        <path class="edge" d="M170 66 L230 66" marker-end="url(#arrow-b)"/><text class="el num" x="200" y="58" text-anchor="middle">1</text>
+        <path class="edge" d="M380 66 L440 66" marker-end="url(#arrow-b)"/><text class="el num" x="410" y="58" text-anchor="middle">2</text>
+        <path class="edge" d="M590 66 L650 66" marker-end="url(#arrow-b)"/><text class="el num" x="620" y="58" text-anchor="middle">3</text>
+        <path class="edge dash" d="M800 66 L900 66" marker-end="url(#arrow-b)"/><text class="el num" x="830" y="58" text-anchor="middle">4</text><text class="el" x="860" y="58" text-anchor="middle">load</text>
+
+        <rect class="zone" x="10" y="150" width="830" height="250" rx="10"/>
+        <text class="zt" x="830" y="168" text-anchor="end">Calls made by rag-api, in order</text>
+        <rect class="zone" x="860" y="150" width="210" height="250" rx="10"/>
+        <text class="zt" x="1060" y="168" text-anchor="end">Side lanes</text>
+
+        <path class="edge" d="M725 92 L725 130 L105 130 L105 180" marker-end="url(#arrow-b)"/><text class="el num" x="111" y="170">5</text>
+
+        <g class="node c-sec"><rect x="30" y="180" width="150" height="52" rx="8"/><text class="t" x="105" y="202" text-anchor="middle">Model Armor (in)</text><text class="ts" x="105" y="219" text-anchor="middle">screen · 30–80 ms</text></g>
+        <g class="node c-store"><rect x="240" y="180" width="150" height="52" rx="8"/><text class="t" x="315" y="202" text-anchor="middle">Memorystore</text><text class="ts" x="315" y="219" text-anchor="middle">cache · 1–3 ms</text></g>
+        <g class="node c-ai"><rect x="450" y="180" width="150" height="52" rx="8"/><text class="t" x="525" y="202" text-anchor="middle">Query embedding</text><text class="ts" x="525" y="219" text-anchor="middle">Vertex · 20–60 ms</text></g>
+        <g class="node c-store"><rect x="660" y="180" width="150" height="52" rx="8"/><text class="t" x="735" y="202" text-anchor="middle">Vector Search</text><text class="ts" x="735" y="219" text-anchor="middle">hybrid · 10–40 ms</text></g>
+
+        <path class="edge" d="M180 206 L240 206" marker-end="url(#arrow-b)"/><text class="el num" x="210" y="198" text-anchor="middle">6</text>
+        <path class="edge" d="M390 206 L450 206" marker-end="url(#arrow-b)"/><text class="el num" x="420" y="198" text-anchor="middle">7</text>
+        <path class="edge" d="M600 206 L660 206" marker-end="url(#arrow-b)"/><text class="el num" x="630" y="198" text-anchor="middle">8</text>
+        <path class="edge" d="M735 232 L735 310" marker-end="url(#arrow-b)"/><text class="el num" x="741" y="275">9</text><text class="el" x="729" y="275" text-anchor="end">top-50</text>
+        <path class="edge dash" d="M315 232 L315 310" marker-end="url(#arrow-b)"/><text class="el" x="309" y="275" text-anchor="end">cache hit</text>
+
+        <g class="node c-ai"><rect x="660" y="310" width="150" height="52" rx="8"/><text class="t" x="735" y="332" text-anchor="middle">Ranking AP<tspan>I</tspan></text><text class="ts" x="735" y="349" text-anchor="middle">rerank · 50–150 ms</text></g>
+        <g class="node c-ai"><rect x="450" y="310" width="150" height="52" rx="8"/><text class="t" x="525" y="332" text-anchor="middle">Gemini (stream)</text><text class="ts" x="525" y="349" text-anchor="middle">TTF<tspan>T</tspan> 0.3–2 s</text></g>
+        <g class="node c-sec"><rect x="240" y="310" width="150" height="52" rx="8"/><text class="t" x="315" y="332" text-anchor="middle">Model Armor (out)</text><text class="ts" x="315" y="349" text-anchor="middle">per chunk · 30–80 ms</text></g>
+        <g class="node c-user"><rect x="30" y="310" width="150" height="52" rx="8"/><text class="t" x="105" y="332" text-anchor="middle">Stream to user</text><text class="ts" x="105" y="349" text-anchor="middle">SS<tspan>E</tspan> via gateway</text></g>
+
+        <path class="edge" d="M660 336 L600 336" marker-end="url(#arrow-b)"/><text class="el num" x="630" y="328" text-anchor="middle">10</text>
+        <path class="edge" d="M450 336 L390 336" marker-end="url(#arrow-b)"/><text class="el num" x="420" y="328" text-anchor="middle">11</text>
+        <path class="edge" d="M240 336 L180 336" marker-end="url(#arrow-b)"/><text class="el num" x="210" y="328" text-anchor="middle">12</text>
+
+        <g class="node c-obs"><rect x="885" y="180" width="160" height="52" rx="8"/><text class="t" x="965" y="202" text-anchor="middle">Cloud Logging</text><text class="ts" x="965" y="219" text-anchor="middle">async · ~0 ms on path</text></g>
+        <g class="node c-obs"><rect x="885" y="250" width="160" height="52" rx="8"/><text class="t" x="965" y="272" text-anchor="middle">Cloud Trace</text><text class="ts" x="965" y="289" text-anchor="middle">span per step</text></g>
+        <g class="node c-sec"><rect x="885" y="320" width="160" height="52" rx="8"/><text class="t" x="965" y="342" text-anchor="middle">Secret Manager</text><text class="ts" x="965" y="359" text-anchor="middle">read at startup</text></g>
+      </svg>
+      <figcaption>Diagram B. Steps 5–12 are calls made by one Cloud Run service; latencies in the boxes are typical p50 ranges (illustrative). A cache hit skips steps 7–10. Side lanes are off the critical path.</figcaption>
+    </figure>
+
+    <h3>Step by step</h3>
+    <ol>
+      <li><b>Edge.</b> Global external Application Load Balancer with a serverless NEG; Cloud Armor applies WAF rules, per-IP rate limits and geo rules before anything costs tokens.</li>
+      <li><b>Gateway.</b> Apigee (or API Gateway) validates the JWT from Identity Platform / IAP, enforces per-tenant quotas (including token quotas in Apigee), and adds tenant headers.</li>
+      <li><b>rag-api.</b> FastAPI on Cloud Run, concurrency ~40–80 per instance (I/O bound), min instances ≥ 1 for no cold start, CPU always allocated if you do async work after the response.</li>
+      <li><b>History.</b> Load the last N turns from Firestore (in parallel with step 5) and rewrite the follow-up into a standalone query if needed (a small Flash call, adds 200–500 ms; skip for first turns).</li>
+      <li><b>Model Armor (input).</b> Prompt-injection / jailbreak and sensitive-data screening of the user message. Block, or log and continue, by template policy.</li>
+      <li><b>Cache.</b> Exact-match cache in Memorystore keyed on (tenant, normalised query, index version, user group set). A semantic cache is possible but must respect ACLs.</li>
+      <li><b>Query embedding.</b> Same model as ingestion, <code>task_type=RETRIEVAL_QUERY</code>.</li>
+      <li><b>Hybrid retrieve.</b> Vector Search query with dense + sparse vectors, RRF fusion, and token restricts built <i>server-side</i> from the verified identity (<code>tenant=acme</code>, <code>group in user.groups</code>). Return top 50.</li>
+      <li><b>Rerank.</b> Ranking API scores the 50 candidates against the query; keep top 5–8 that fit the token budget.</li>
+      <li><b>Generate.</b> Gemini with a cached system prompt (context caching), the chunks with ids, and an instruction to cite ids. Stream tokens.</li>
+      <li><b>Model Armor (output).</b> Screen buffered chunks (e.g. every sentence) for harmful content or leaked sensitive data; check citations reference retrieved ids.</li>
+      <li><b>Return.</b> SSE back through the gateway. After the stream: write the turn to Firestore, emit a trace span tree and a structured log with token counts, retrieval ids and cost.</li>
+    </ol>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Output screening and streaming fight each other: screening the full answer before sending kills perceived latency, screening nothing is risky. Buffer per sentence or per ~200 tokens, and retract (replace with a refusal) if a later chunk fails. Say this trade-off explicitly.</p></div>
+
+    <h3>Which retrieval backend (GCP only)</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th></th><th>Vertex AI Search</th><th>Vertex AI RAG Engine</th><th>Vector Search + your pipeline</th><th>AlloyDB AI</th></tr></thead>
+      <tbody>
+        <tr><td>You own</td><td>Almost nothing: connectors, parsing, chunking, ranking, ACLs managed</td><td>Corpus config, chunk size, backend choice</td><td>Everything: parse, chunk, sparse vectors, fusion, rerank, ACL restricts</td><td>Schema, SQL, index params, RLS</td></tr>
+        <tr><td>Best for</td><td>Enterprise doc search with Drive/SharePoint/Confluence ACLs, fast delivery</td><td>Gemini apps that want managed RAG with some control, prototypes to mid scale</td><td>Large scale, low latency, custom ranking, multi-tenant restricts</td><td>Data already in Postgres; joins of vectors with business tables; transactional freshness</td></tr>
+        <tr><td>Cost shape</td><td>Per query + storage (Standard vs Enterprise editions)</td><td>Backend cost (RagManagedDb tier or Vector Search nodes) + embeddings</td><td>Fixed node-hours + embeddings + Ranking API</td><td>Instance vCPU/RAM (fixed), no per-query fee</td></tr>
+        <tr><td>Watch out</td><td>Less control over chunking and prompts</td><td>Feature set and backends vary by region; some features preview</td><td>Idle node cost, you build BM25 / sparse</td><td>Scale ceiling of one primary; tune ScaNN</td></tr>
+      </tbody>
+    </table></div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"The serving path is one stateless Cloud Run service behind Load Balancing, Cloud Armor and Apigee. Per request it screens input with Model Armor, checks Memorystore, embeds the query, does hybrid Vector Search with server-side ACL restricts, reranks with the Ranking API and streams Gemini output through Model Armor. Retrieval is about 100–300 ms; the model is 80% or more of the latency and most of the cost, so that's where I optimise."</p></div>
+  </section>
+
+  <section>
+    <h2>Diagram C — Agentic insights application on GCP</h2>
+    <figure class="diagram">
+      <svg viewBox="0 0 1080 510" role="img" aria-label="Agentic application on GCP: Gemini Enterprise or web app through an agent gateway to an ADK root agent on Agent Engine with insights, docs and report sub-agents, tools for BigQuery, Vertex AI Search, code execution and custom tools, sessions, memory bank, remote agent, Model Armor, human approval and observability">
+        <defs><marker id="arrow-c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+        <rect class="zone" x="390" y="25" width="500" height="245" rx="10"/>
+        <text class="zt" x="400" y="42">Vertex A<tspan>I</tspan> Agent Engine (or Cloud Run)</text>
+        <rect class="zone" x="390" y="315" width="680" height="95" rx="10"/>
+        <text class="zt" x="1060" y="333" text-anchor="end">Tools</text>
+
+        <g class="node c-user"><rect x="20" y="50" width="150" height="52" rx="8"/><text class="t" x="95" y="72" text-anchor="middle">Gemini Enterprise</text><text class="ts" x="95" y="89" text-anchor="middle">or custom web app</text></g>
+        <g class="node c-serve"><rect x="200" y="50" width="150" height="52" rx="8"/><text class="t" x="275" y="72" text-anchor="middle">Agent gateway</text><text class="ts" x="275" y="89" text-anchor="middle">Cloud Run / Apigee</text></g>
+        <g class="node c-ai"><rect x="565" y="50" width="150" height="52" rx="8"/><text class="t" x="640" y="72" text-anchor="middle">Root agent</text><text class="ts" x="640" y="89" text-anchor="middle">router / planner</text></g>
+        <g class="node c-store"><rect x="910" y="50" width="150" height="52" rx="8"/><text class="t" x="985" y="72" text-anchor="middle">Sessions</text><text class="ts" x="985" y="89" text-anchor="middle">events + state</text></g>
+        <g class="node c-store"><rect x="910" y="120" width="150" height="52" rx="8"/><text class="t" x="985" y="142" text-anchor="middle">Memory Bank</text><text class="ts" x="985" y="159" text-anchor="middle">long-term user facts</text></g>
+
+        <path class="edge" d="M170 76 L200 76" marker-end="url(#arrow-c)"/>
+        <path class="edge" d="M350 76 L565 76" marker-end="url(#arrow-c)"/><text class="el" x="457" y="68" text-anchor="middle">query + user token</text>
+        <path class="edge dash" d="M715 76 L910 76" marker-end="url(#arrow-c)"/><text class="el" x="812" y="68" text-anchor="middle">session state</text>
+        <path class="edge dash" d="M715 92 L860 92 L860 146 L910 146" marker-end="url(#arrow-c)"/><text class="el" x="854" y="125" text-anchor="end">recall</text>
+
+        <g class="node c-ai"><rect x="400" y="190" width="150" height="52" rx="8"/><text class="t" x="475" y="212" text-anchor="middle">Insights agent</text><text class="ts" x="475" y="229" text-anchor="middle">NL → S<tspan>QL</tspan> → finding</text></g>
+        <g class="node c-ai"><rect x="565" y="190" width="150" height="52" rx="8"/><text class="t" x="640" y="212" text-anchor="middle">Docs agent</text><text class="ts" x="640" y="229" text-anchor="middle">RA<tspan>G</tspan> over policies</text></g>
+        <g class="node c-ai"><rect x="730" y="190" width="150" height="52" rx="8"/><text class="t" x="805" y="212" text-anchor="middle">Report agent</text><text class="ts" x="805" y="229" text-anchor="middle">charts, digest</text></g>
+        <g class="node c-ai"><rect x="910" y="190" width="150" height="52" rx="8"/><text class="t" x="985" y="212" text-anchor="middle">Remote agent</text><text class="ts" x="985" y="229" text-anchor="middle">Agent2Agent protocol</text></g>
+
+        <path class="edge" d="M600 102 L600 150 L475 150 L475 190" marker-end="url(#arrow-c)"/>
+        <path class="edge" d="M640 102 L640 190" marker-end="url(#arrow-c)"/><text class="el" x="646" y="140">delegate</text>
+        <path class="edge" d="M680 102 L680 150 L805 150 L805 190" marker-end="url(#arrow-c)"/>
+        <path class="edge dash" d="M880 216 L910 216" marker-end="url(#arrow-c)"/>
+
+        <g class="node c-store"><rect x="400" y="340" width="150" height="52" rx="8"/><text class="t" x="475" y="362" text-anchor="middle">BigQuery toolset</text><text class="ts" x="475" y="379" text-anchor="middle">or MC<tspan>P</tspan> Toolbox</text></g>
+        <g class="node c-store"><rect x="565" y="340" width="150" height="52" rx="8"/><text class="t" x="640" y="362" text-anchor="middle">Vertex A<tspan>I</tspan> Search</text><text class="ts" x="640" y="379" text-anchor="middle">search tool</text></g>
+        <g class="node c-serve"><rect x="730" y="340" width="150" height="52" rx="8"/><text class="t" x="805" y="362" text-anchor="middle">Code execution</text><text class="ts" x="805" y="379" text-anchor="middle">charts, pandas</text></g>
+        <g class="node c-serve"><rect x="900" y="340" width="150" height="52" rx="8"/><text class="t" x="975" y="362" text-anchor="middle">Custom tools</text><text class="ts" x="975" y="379" text-anchor="middle">Looker, Docs, Run</text></g>
+
+        <path class="edge" d="M475 242 L475 340" marker-end="url(#arrow-c)"/><text class="el" x="481" y="290">execute_sql</text>
+        <path class="edge" d="M640 242 L640 340" marker-end="url(#arrow-c)"/><text class="el" x="646" y="290">search</text>
+        <path class="edge" d="M805 242 L805 340" marker-end="url(#arrow-c)"/>
+        <path class="edge" d="M860 242 L860 300 L975 300 L975 340" marker-end="url(#arrow-c)"/><text class="el" x="917" y="294" text-anchor="middle">FunctionTool</text>
+
+        <g class="node c-sec"><rect x="200" y="190" width="150" height="52" rx="8"/><text class="t" x="275" y="212" text-anchor="middle">Model Armor</text><text class="ts" x="275" y="229" text-anchor="middle">via callbacks</text></g>
+        <path class="edge dash" d="M275 102 L275 190" marker-end="url(#arrow-c)"/><text class="el" x="281" y="150">screen in / out</text>
+        <g class="node c-user"><rect x="20" y="340" width="150" height="52" rx="8"/><text class="t" x="95" y="362" text-anchor="middle">Human approval</text><text class="ts" x="95" y="379" text-anchor="middle">costly / side effects</text></g>
+        <path class="edge dash" d="M400 366 L170 366" marker-end="url(#arrow-c)"/><text class="el" x="285" y="358" text-anchor="middle">confirmation request</text>
+        <path class="edge dash" d="M95 340 L95 102" marker-end="url(#arrow-c)"/><text class="el" x="101" y="225">shown in chat</text>
+
+        <g class="node c-obs"><rect x="20" y="440" width="700" height="52" rx="8"/><text class="t" x="370" y="462" text-anchor="middle">Cloud Trace · Logging · Monitoring</text><text class="ts" x="370" y="479" text-anchor="middle">one trace per turn; span per agent, LL<tspan>M</tspan> call and tool call; tokens, bytes scanned, cost as attributes</text></g>
+        <g class="node c-obs"><rect x="740" y="440" width="330" height="52" rx="8"/><text class="t" x="905" y="462" text-anchor="middle">Evaluation</text><text class="ts" x="905" y="479" text-anchor="middle">adk eval in C<tspan>I</tspan> · Gen A<tspan>I</tspan> evaluation service</text></g>
+      </svg>
+      <figcaption>Diagram C. Solid = synchronous calls, dashed = state, screening or approval paths. Sub-agents are LlmAgents in the same ADK process; the remote agent is a separately deployed service reached over A2A.</figcaption>
+    </figure>
+
+    <h3>The agent loop (what happens in one turn)</h3>
+    <ol>
+      <li><b>Receive.</b> Gateway authenticates the user and calls the deployed agent (<code>stream_query</code> on Agent Engine, or <code>/run_sse</code> on an ADK API server in Cloud Run) with <code>user_id</code> + <code>session_id</code>.</li>
+      <li><b>Load context.</b> Runner loads the session (events + <code>state</code>) from Sessions; optionally a <code>load_memory</code> / preload-memory tool pulls relevant long-term facts from Memory Bank.</li>
+      <li><b>Plan / route.</b> Root agent's LLM call decides: answer directly, or transfer to a sub-agent (<code>transfer_to_agent</code>, driven by sub-agent <code>description</code>s) or call it as an <code>AgentTool</code> (root keeps control and gets the result back).</li>
+      <li><b>Act.</b> Sub-agent loops: LLM emits a function call → <code>before_tool_callback</code> (guardrails) → tool runs → result appended as an event → LLM reasons again. Repeats until it emits a final text response or hits a limit.</li>
+      <li><b>Pause if needed.</b> A tool that needs human confirmation returns a pending status (ADK supports tool confirmation / long-running tools); the UI asks the user; the turn resumes with the approval event.</li>
+      <li><b>Respond.</b> Final response events stream to the UI; <code>state</code> deltas and artifacts (chart PNG, report link) are saved; Memory Bank can extract new memories from the session asynchronously.</li>
+      <li><b>Observe.</b> Every step is a span; limits on LLM calls per turn and on BigQuery bytes per turn stop runaway loops.</li>
+    </ol>
+    <div class="callout tip"><span class="label">Tip</span><p>Use <b>workflow agents</b> where the order is known: <code>SequentialAgent</code> (generate SQL → validate → run → summarise), <code>ParallelAgent</code> (query 3 sources at once), <code>LoopAgent</code> (refine until a check passes, with <code>max_iterations</code>). Keep LLM routing only where the path really depends on the question. It is cheaper, faster and easier to test.</p></div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"The agent is an ADK root agent on Vertex AI Agent Engine that routes to specialised sub-agents: insights over BigQuery, docs over Vertex AI Search, and a report agent that makes charts and digests. Tools are least-privilege, BigQuery runs with the end user's identity so row-level security applies, every SQL call passes a guardrail callback with a dry-run byte budget, and anything costly or with side effects asks the user first. Sessions and Memory Bank are managed by Agent Engine, and every LLM and tool call is a span in Cloud Trace."</p></div>
+  </section>
+
+  <section>
+    <h2>How to explain this in 2 minutes</h2>
+    <h3>RAG talk track (draw Diagram A, then B)</h3>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"Two planes. The <b>ingestion plane</b> is async and event-driven: documents land in Cloud Storage, Pub/Sub fans out to Cloud Run jobs that parse with Document AI, redact PII, chunk, embed with Vertex and upsert into Vector Search with tenant and group restricts. A registry with content hashes makes it idempotent. The <b>serving plane</b> is a stateless Cloud Run API behind Load Balancing, Cloud Armor and Apigee. Per request: Model Armor on the prompt, cache check in Memorystore, query embedding, hybrid search with ACL filters from the verified token, Ranking API, then Gemini streaming with citations and Model Armor on the output. Everything is traced in Cloud Trace with token and cost attributes, and a golden-set eval gates every prompt, model or index change. Retrieval is about 200 ms; the model is most of the latency and cost, so I use Flash by default, context caching, tight top-k and a response cache."</p></div>
+    <h3>Agent talk track (draw Diagram C)</h3>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"The front end is Gemini Enterprise for employees or our own web app. It calls an ADK root agent on Vertex AI Agent Engine, which routes to three sub-agents: an insights agent with the BigQuery toolset, a docs agent with Vertex AI Search, and a report agent that makes charts and digests through custom tools. Agent Engine gives me managed scaling, Sessions and Memory Bank. Safety is in layers: read-only BigQuery with end-user credentials so row-level security applies, a before-tool callback that blocks non-SELECT SQL and dry-runs against a byte budget, Model Armor on input and output, and a human approval step for anything costly or with side effects. A turn takes 5 to 30 seconds, so the UI streams progress events. We evaluate trajectories and answers with adk eval in CI before each deploy."</p></div>
+
+    <h3>Microservice responsibility table</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Service</th><th>Runs on</th><th>Owner</th><th>Scaling</th><th>SLO (example)</th></tr></thead>
+      <tbody>
+        <tr><td><code>ingest-sync</code></td><td>Workflows + Cloud Run job</td><td>Data engineering</td><td>Scheduled; parallel tasks per source</td><td>Source change visible in search within 1 h</td></tr>
+        <tr><td><code>doc-parser</code> / <code>chunker</code></td><td>Cloud Run jobs</td><td>Data engineering</td><td>Task count from Pub/Sub backlog</td><td>99% of docs indexed &lt; 15 min; dead-letter rate &lt; 0.5%</td></tr>
+        <tr><td><code>embedder</code></td><td>Cloud Run job / Vertex batch prediction</td><td>ML platform</td><td>Quota-aware batch size, exponential backoff</td><td>Backfill throughput target, zero mixed-model indexes</td></tr>
+        <tr><td>Vector index</td><td>Vertex AI Vector Search</td><td>ML platform</td><td>Replica autoscaling on endpoint</td><td>p95 &lt; 50 ms; recall@10 ≥ agreed baseline</td></tr>
+        <tr><td><code>rag-api</code></td><td>Cloud Run service</td><td>App team</td><td>Concurrency 40–80, min instances ≥ 2</td><td>p95 TTFT &lt; 1.5 s; 99.9% availability; groundedness ≥ baseline</td></tr>
+        <tr><td><code>agent-gateway</code></td><td>Cloud Run / Apigee</td><td>Platform team</td><td>Request-based</td><td>Auth overhead p95 &lt; 50 ms</td></tr>
+        <tr><td><code>insights-agent</code></td><td>Vertex AI Agent Engine</td><td>AI team</td><td>Min / max instances, concurrency per instance</td><td>First progress event &lt; 1 s; p95 turn &lt; 20 s; task success ≥ 85% on eval set</td></tr>
+        <tr><td><code>chart-tool</code> / <code>report-tool</code></td><td>Cloud Run services</td><td>AI team</td><td>Request-based, scale to zero</td><td>p95 &lt; 2 s</td></tr>
+        <tr><td><code>eval-pipeline</code></td><td>Cloud Build / Cloud Run job</td><td>AI quality</td><td>Per PR + nightly</td><td>No regression vs baseline on golden set</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
+  <section>
+    <h2>Porting BigQuery low-code conversational agents to ADK</h2>
+    <h3>The low-code options today</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Option</th><th>What it is</th><th>Good at</th></tr></thead>
+      <tbody>
+        <tr><td><b>BigQuery data agents / Conversational Analytics</b> (BigQuery Studio)</td><td>Configure a data agent on chosen tables with instructions, table and field descriptions, example (verified) queries and a glossary; chat in BigQuery Studio. Same engine exposed as the <b>Conversational Analytics API</b> (<code>geminidataanalytics</code>) for embedding in apps.</td><td>Fast NL→SQL, built-in charts, managed by Google, no code.</td></tr>
+        <tr><td><b>Looker Conversational Analytics</b></td><td>Chat over Looker Explores, grounded in the LookML semantic model.</td><td>Governed metric definitions; business users already in Looker.</td></tr>
+        <tr><td><b>Dialogflow CX / Conversational Agents console</b></td><td>Playbooks (generative) + flows (deterministic), data store tools, webhooks; telephony and chat channels.</td><td>Customer-facing chatbots with strict flows; not an analytics tool.</td></tr>
+      </tbody>
+    </table></div>
+    <p>Names and preview/GA status of these products change often; check the current console.</p>
+
+    <h3>Where low-code hits its limits</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Need</th><th>Low-code limit</th><th>ADK answer</th></tr></thead>
+      <tbody>
+        <tr><td>Custom logic</td><td>Fixed NL→SQL → answer flow</td><td>Any Python: multi-step plans, validation, retries, workflow agents</td></tr>
+        <tr><td>Multi-source</td><td>BigQuery / Looker sources only</td><td>Tools for BigQuery, AlloyDB, APIs, documents (RAG), other agents via A2A</td></tr>
+        <tr><td>Report formats</td><td>Chat answer + built-in chart</td><td>Docs / Sheets / PDF / slide generation, Looker links, email digests</td></tr>
+        <tr><td>Custom charts and branding</td><td>Standard chart types, Google UI</td><td>Vega-Lite / matplotlib with your theme, own UI or Gemini Enterprise</td></tr>
+        <tr><td>Guardrails</td><td>Platform-level only</td><td>Callbacks before/after model and tool; Model Armor; human approval</td></tr>
+        <tr><td>Testing / CI</td><td>Manual testing in console</td><td><code>adk eval</code> eval sets in CI, trajectory checks, versioned prompts in Git</td></tr>
+        <tr><td>Cost control</td><td>Limited per-query control</td><td>Dry run + byte budget per call, per-turn limits, model routing (Flash vs Pro)</td></tr>
+        <tr><td>Proactive insights</td><td>User has to ask</td><td>Scheduled digests, anomaly detection and forecasting jobs</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>Diagram D — before / after</h3>
+    <figure class="diagram">
+      <svg viewBox="0 0 1080 330" role="img" aria-label="Before: analyst uses a BigQuery data agent with config and built-in charts over BigQuery tables. After: custom web app or Gemini Enterprise calls a root LlmAgent on Agent Engine with guardrail callbacks, Conversational Analytics tool, BigQuery toolset, BigQuery ML, chart and report tools and evals">
+        <defs><marker id="arrow-d" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+        <rect class="zone" x="10" y="30" width="440" height="285" rx="10"/>
+        <text class="zt" x="20" y="52">Before · low-code</text>
+        <rect class="zone" x="490" y="30" width="580" height="285" rx="10"/>
+        <text class="zt" x="500" y="52">After · high-code agent</text>
+
+        <g class="node c-user"><rect x="40" y="65" width="150" height="52" rx="8"/><text class="t" x="115" y="87" text-anchor="middle">Analyst</text><text class="ts" x="115" y="104" text-anchor="middle">BigQuery Studio, Looker</text></g>
+        <g class="node c-ai"><rect x="40" y="155" width="150" height="52" rx="8"/><text class="t" x="115" y="177" text-anchor="middle">Data agent</text><text class="ts" x="115" y="194" text-anchor="middle">Conversational Analytics</text></g>
+        <g class="node c-store"><rect x="40" y="245" width="150" height="52" rx="8"/><text class="t" x="115" y="267" text-anchor="middle">BigQuery tables</text><text class="ts" x="115" y="284" text-anchor="middle">chosen per agent</text></g>
+        <g class="node c-store"><rect x="260" y="155" width="150" height="52" rx="8"/><text class="t" x="335" y="177" text-anchor="middle">Agent config</text><text class="ts" x="335" y="194" text-anchor="middle">instructions, examples</text></g>
+        <g class="node c-serve"><rect x="260" y="245" width="150" height="52" rx="8"/><text class="t" x="335" y="267" text-anchor="middle">Built-in charts</text><text class="ts" x="335" y="284" text-anchor="middle">fixed formats</text></g>
+        <text class="el" x="260" y="82">Limits: one data domain,</text>
+        <text class="el" x="260" y="97">fixed U<tspan>X</tspan>, few hooks for</text>
+        <text class="el" x="260" y="112">guardrails, tests, cost caps</text>
+
+        <path class="edge" d="M115 117 L115 155" marker-end="url(#arrow-d)"/>
+        <path class="edge" d="M115 207 L115 245" marker-end="url(#arrow-d)"/>
+        <path class="edge" d="M260 181 L190 181" marker-end="url(#arrow-d)"/>
+        <path class="edge" d="M190 197 L225 197 L225 271 L260 271" marker-end="url(#arrow-d)"/>
+
+        <path class="edge" d="M450 172 L490 172" marker-end="url(#arrow-d)"/><text class="el num" x="470" y="164" text-anchor="middle">port</text>
+
+        <g class="node c-user"><rect x="510" y="65" width="150" height="52" rx="8"/><text class="t" x="585" y="87" text-anchor="middle">Custom web app</text><text class="ts" x="585" y="104" text-anchor="middle">or Gemini Enterprise</text></g>
+        <g class="node c-ai"><rect x="510" y="155" width="150" height="52" rx="8"/><text class="t" x="585" y="177" text-anchor="middle">Root LlmAgent</text><text class="ts" x="585" y="194" text-anchor="middle">on Agent Engine</text></g>
+        <g class="node c-sec"><rect x="510" y="245" width="150" height="52" rx="8"/><text class="t" x="585" y="267" text-anchor="middle">Guardrail callbacks</text><text class="ts" x="585" y="284" text-anchor="middle">SELECT-only, byte cap</text></g>
+        <g class="node c-ai"><rect x="700" y="65" width="150" height="52" rx="8"/><text class="t" x="775" y="87" text-anchor="middle">ask_data_insights</text><text class="ts" x="775" y="104" text-anchor="middle">Conv. Analytics as tool</text></g>
+        <g class="node c-store"><rect x="700" y="155" width="150" height="52" rx="8"/><text class="t" x="775" y="177" text-anchor="middle">BigQueryToolset</text><text class="ts" x="775" y="194" text-anchor="middle">read-only, end-user</text></g>
+        <g class="node c-store"><rect x="700" y="245" width="150" height="52" rx="8"/><text class="t" x="775" y="267" text-anchor="middle">BigQuery M<tspan>L</tspan></text><text class="ts" x="775" y="284" text-anchor="middle">A<tspan>I</tspan>.FORECAST, anomalies</text></g>
+        <g class="node c-serve"><rect x="890" y="65" width="150" height="52" rx="8"/><text class="t" x="965" y="87" text-anchor="middle">Chart tool</text><text class="ts" x="965" y="104" text-anchor="middle">Vega-Lite → G<tspan>CS</tspan></text></g>
+        <g class="node c-serve"><rect x="890" y="155" width="150" height="52" rx="8"/><text class="t" x="965" y="177" text-anchor="middle">Report tool</text><text class="ts" x="965" y="194" text-anchor="middle">Docs / Sheets / PD<tspan>F</tspan></text></g>
+        <g class="node c-obs"><rect x="890" y="245" width="150" height="52" rx="8"/><text class="t" x="965" y="267" text-anchor="middle">adk eval + C<tspan>I</tspan></text><text class="ts" x="965" y="284" text-anchor="middle">golden questions</text></g>
+
+        <path class="edge" d="M585 117 L585 155" marker-end="url(#arrow-d)"/>
+        <path class="edge" d="M585 207 L585 245" marker-end="url(#arrow-d)"/><text class="el" x="591" y="230">before_tool</text>
+        <path class="edge" d="M660 181 L700 181" marker-end="url(#arrow-d)"/>
+        <path class="edge" d="M660 165 L680 165 L680 91 L700 91" marker-end="url(#arrow-d)"/>
+        <path class="edge" d="M660 197 L680 197 L680 271 L700 271" marker-end="url(#arrow-d)"/>
+        <path class="edge" d="M850 170 L870 170 L870 91 L890 91" marker-end="url(#arrow-d)"/>
+        <path class="edge" d="M965 117 L965 155" marker-end="url(#arrow-d)"/><text class="el" x="971" y="140">embed chart</text>
+      </svg>
+      <figcaption>Diagram D. The data agent's configuration becomes the ADK agent's instruction plus tools. Keep the managed NL→SQL as a tool, or replace it with your own; add chart, report and forecasting tools, guardrails and evals around it. Chart and report tools are called by the root or report agent.</figcaption>
+    </figure>
+
+    <h3>Migration plan, step by step</h3>
+    <ol>
+      <li><b>Inventory the low-code agent.</b> Export its system instructions, data sources (tables, Explores), field descriptions, glossary terms, example / verified queries, and the top 50 real user questions with accepted answers. This becomes your <b>golden eval set</b>.</li>
+      <li><b>Recreate the brain as an ADK instruction.</b> Persona, business rules ("revenue = net of returns"), glossary, SQL style rules (partition filters, fiscal calendar). Long schema text goes into a tool (<code>get_table_info</code>) or a retrieval step, not the prompt.</li>
+      <li><b>Choose the NL→SQL path.</b> (a) <b>Reuse</b> the managed engine: call the Conversational Analytics API through the toolset's <code>ask_data_insights</code> tool (keeps Google's NL→SQL quality and your authored context). (b) <b>Own it</b>: <code>get_table_info</code> + schema retrieval over a column/description index + few-shot verified queries + <code>execute_sql</code>. Start with (a), move to (b) for cross-source joins, custom validation or cost control.</li>
+      <li><b>Add custom tools.</b> Chart (Vega-Lite spec or matplotlib PNG saved to Cloud Storage / ADK artifacts), report (Docs / Sheets / PDF, or a Looker dashboard link), anomaly detection and forecasting (BigQuery ML, <code>AI.FORECAST</code>, <code>ML.DETECT_ANOMALIES</code>), and a scheduled <b>insight digest</b> (Cloud Scheduler → job that runs the agent on a fixed question list and emails the result).</li>
+      <li><b>Split into agents only where it pays.</b> Root router + insights + docs + report agents, or a <code>SequentialAgent</code> for fixed pipelines.</li>
+      <li><b>Sessions and memory.</b> <code>VertexAiSessionService</code> in prod (Agent Engine Sessions), Memory Bank for user preferences ("I report in EUR, fiscal year starts April").</li>
+      <li><b>Guardrails.</b> <code>WriteMode.BLOCKED</code>, SELECT-only + dry-run budget callback, BigQuery custom quotas per user per day, Model Armor, human confirmation above a cost threshold.</li>
+      <li><b>Evaluate.</b> <code>adk eval</code> with eval sets (expected tool trajectory + reference answer), plus a SQL-result check (execute both queries, compare result sets). Gate CI on no regression vs the low-code baseline.</li>
+      <li><b>Deploy.</b> <code>adk deploy agent_engine</code> (or <code>vertexai</code> <code>agent_engines</code>), with tracing on. Front end: register in Gemini Enterprise for employees, or a custom web app calling <code>stream_query</code>.</li>
+      <li><b>Run both in parallel,</b> compare on real traffic (answer acceptance, latency, bytes scanned per turn), then retire the low-code agent.</li>
+    </ol>
+
+    <h3>Python ADK skeleton</h3>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Check against current ADK docs; APIs evolve. The names below match ADK Python 1.x (BigQuery toolset under <code>google.adk.tools.bigquery</code>); parameters and tool names change between releases.</p></div>
+    <pre><code class="language-python"># insights_agent/agent.py  (check against current ADK docs; APIs evolve)
+import json
+import uuid
+from typing import Any, Optional
+
+import google.auth
+from google.cloud import bigquery, storage
+from google.adk.agents import LlmAgent
+from google.adk.tools import ToolContext, VertexAiSearchTool
+from google.adk.tools.base_tool import BaseTool
+from google.adk.tools.bigquery import BigQueryCredentialsConfig, BigQueryToolset
+from google.adk.tools.bigquery.config import BigQueryToolConfig, WriteMode
+
+PROJECT = "acme-analytics"
+BUCKET = "acme-agent-artifacts"
+DATA_STORE = "projects/acme/locations/global/collections/default_collection/dataStores/policies"
+MAX_BYTES = 20 * 1024**3  # 20 GiB budget per query
+
+creds, _ = google.auth.default()  # service account; see end-user OAuth note below
+bq_tools = BigQueryToolset(
+    credentials_config=BigQueryCredentialsConfig(credentials=creds),
+    bigquery_tool_config=BigQueryToolConfig(write_mode=WriteMode.BLOCKED),
+    tool_filter=["list_table_ids", "get_table_info", "execute_sql", "ask_data_insights", "forecast"],
+)
+</code></pre>
+    <pre><code class="language-python"># SQL guardrail: SELECT-only + dry-run cost check before execute_sql runs
+_bq = bigquery.Client(project=PROJECT)
+
+def sql_guard(tool: BaseTool, args: dict[str, Any], tool_context: ToolContext) -> Optional[dict]:
+    if tool.name != "execute_sql":
+        return None                                   # other tools run unchanged
+    sql = str(args.get("query", "")).strip().rstrip(";")
+    first = sql.lstrip("(").split(None, 1)[0].upper() if sql else ""
+    if first not in {"SELECT", "WITH"} or ";" in sql:
+        return {"status": "ERROR", "error_details": "Only one SELECT statement is allowed."}
+    cfg = bigquery.QueryJobConfig(dry_run=True, use_query_cache=False)
+    est = _bq.query(sql, job_config=cfg).total_bytes_processed
+    tool_context.state["temp:last_query_gib"] = round(est / 1024**3, 2)
+    if est &gt; MAX_BYTES:
+        return {"status": "ERROR",
+                "error_details": f"Would scan {est / 1024**3:.1f} GiB, limit is "
+                                 f"{MAX_BYTES / 1024**3:.0f} GiB. Add a partition filter or aggregate."}
+    return None                                       # None = let the real tool run
+</code></pre>
+    <pre><code class="language-python"># Custom FunctionTool: plain function with type hints + docstring
+def make_chart(title: str, vega_lite_json: str, tool_context: ToolContext) -&gt; dict:
+    """Save a Vega-Lite chart spec for the UI to render. Returns the chart URI."""
+    spec = json.loads(vega_lite_json)
+    spec["config"] = {"font": "Inter", "range": {"category": ["#2557d6", "#0f7b52", "#b45309"]}}
+    name = f"charts/{uuid.uuid4()}.json"
+    storage.Client().bucket(BUCKET).blob(name).upload_from_string(
+        json.dumps({"title": title, "spec": spec}), content_type="application/json")
+    tool_context.state["last_chart_uri"] = f"gs://{BUCKET}/{name}"
+    return {"status": "ok", "chart_uri": f"gs://{BUCKET}/{name}"}
+
+insights_agent = LlmAgent(
+    name="insights_agent", model="gemini-2.5-pro",   # use the current Pro-class model
+    description="Answers quantitative questions from BigQuery sales and finance data.",
+    instruction=("Call get_table_info before writing SQL. Always filter on the partition "
+                 "column order_date. Revenue means net_revenue. Return the SQL, three "
+                 "bullet findings and the key numbers."),
+    tools=[bq_tools], before_tool_callback=sql_guard, output_key="last_finding")
+
+docs_agent = LlmAgent(
+    name="docs_agent", model="gemini-2.5-flash",
+    description="Answers metric-definition and policy questions from internal documents.",
+    instruction="Answer only from search results and cite document titles.",
+    tools=[VertexAiSearchTool(data_store_id=DATA_STORE)])
+
+report_agent = LlmAgent(
+    name="report_agent", model="gemini-2.5-flash",
+    description="Turns findings into a branded chart and a short executive summary.",
+    instruction="Using {last_finding?}, build one chart with make_chart, then write 5 lines.",
+    tools=[make_chart])
+
+root_agent = LlmAgent(
+    name="insights_root", model="gemini-2.5-flash",
+    instruction=("Route data questions to insights_agent, definitions to docs_agent, and "
+                 "chart or report requests to report_agent. Ask one clarifying question "
+                 "if the metric or time period is ambiguous."),
+    sub_agents=[insights_agent, docs_agent, report_agent])
+</code></pre>
+    <pre><code class="language-python"># Local run (async). In prod use VertexAiSessionService / Agent Engine sessions.
+from google.adk.runners import Runner
+from google.adk.sessions import InMemorySessionService
+from google.genai import types
+
+async def ask(question: str) -&gt; None:
+    runner = Runner(agent=root_agent, app_name="insights",
+                    session_service=InMemorySessionService())
+    session = await runner.session_service.create_session(app_name="insights", user_id="u1")
+    msg = types.Content(role="user", parts=[types.Part(text=question)])
+    async for event in runner.run_async(user_id="u1", session_id=session.id, new_message=msg):
+        if event.is_final_response() and event.content:
+            print(event.content.parts[0].text)
+</code></pre>
+    <pre><code># dev loop and deploy (flags vary by ADK version: run `adk deploy agent_engine --help`)
+adk web                                    # dev UI: events, traces, state
+adk eval insights_agent evals/golden.evalset.json
+adk deploy agent_engine --project=acme-analytics --region=us-central1 \
+    --staging_bucket=gs://acme-adk-staging insights_agent
+</code></pre>
+    <pre><code class="language-python"># Alternative deploy from Python (Vertex AI SDK; API surface has changed across versions)
+import vertexai
+from vertexai import agent_engines
+
+vertexai.init(project="acme-analytics", location="us-central1",
+              staging_bucket="gs://acme-adk-staging")
+app = agent_engines.AdkApp(agent=root_agent, enable_tracing=True)
+remote = agent_engines.create(agent_engine=app,
+                              requirements=["google-cloud-aiplatform[adk,agent_engines]"])
+</code></pre>
+    <div class="callout tip"><span class="label">Tip</span><p>Built-in tools such as <code>VertexAiSearchTool</code>, Google Search grounding and built-in code execution have historically had restrictions on being mixed with other tools in the same agent. That is one practical reason to put them in their own sub-agent (or wrap with <code>AgentTool</code>). Check the current limitation in the ADK docs.</p></div>
+
+    <h3>Security model for the insights agent</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Choice</th><th>How</th><th>Trade-off</th></tr></thead>
+      <tbody>
+        <tr><td><b>Service account identity</b></td><td>Agent's service account has <code>bigquery.dataViewer</code> on curated datasets + <code>bigquery.jobUser</code> in a billing project</td><td>Simple; but every user sees what the agent sees, so expose only authorized views / aggregated marts</td></tr>
+        <tr><td><b>End-user identity</b></td><td><code>BigQueryCredentialsConfig(client_id=…, client_secret=…)</code> triggers an OAuth flow; ADK uses the user's token. With Gemini Enterprise, authorizations are configured on the registered agent.</td><td>Row-level security, column-level policy tags and audit logs apply per user; needs consent UX and token handling</td></tr>
+        <tr><td><b>Row-level security</b></td><td><code>CREATE ROW ACCESS POLICY … GRANT TO ("group:emea@…") FILTER USING (region = "EMEA")</code></td><td>Only works if the query runs as the user (or you filter by a session attribute)</td></tr>
+        <tr><td><b>Authorized views / datasets</b></td><td>Agent queries views that expose only allowed columns and rows</td><td>Good with service account mode; more objects to maintain</td></tr>
+        <tr><td><b>Column-level policy tags</b></td><td>Data Catalog taxonomy tags on PII columns; fine-grained reader role required</td><td>Queries touching tagged columns fail cleanly, so the agent must handle the error</td></tr>
+        <tr><td><b>VPC Service Controls</b></td><td>Perimeter around BigQuery, Vertex AI, Cloud Storage, Agent Engine</td><td>Stops exfiltration to outside projects; test with dry-run perimeter first</td></tr>
+      </tbody>
+    </table></div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"I would port in three moves: lift the data agent's instructions, glossary and verified queries into an ADK instruction and an eval set; keep the managed NL→SQL as the <code>ask_data_insights</code> tool at first so quality doesn't drop; then add what low-code can't do: custom chart and report tools, forecasting with BigQuery ML, cross-source tools, SQL guardrail callbacks with a dry-run byte budget, end-user credentials for row-level security, and adk eval in CI. Users see it through Gemini Enterprise or our own branded UI."</p></div>
+  </section>
+
+  <section>
+    <h2>Role of ADK vs the SDKs</h2>
+    <figure class="diagram">
+      <svg viewBox="0 0 1080 300" role="img" aria-label="Layer stack: your agent app on top of ADK, which uses the Google Gen AI SDK for Gemini and MCP Toolbox and A2A for tools and agents; Vertex AI SDK on the left for deployment and platform services; Agent Engine on the right as runtime">
+        <defs><marker id="arrow-e" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+        <g class="node c-serve"><rect x="10" y="20" width="160" height="262" rx="8"/><text class="t" x="90" y="45" text-anchor="middle">Vertex A<tspan>I</tspan> SD<tspan>K</tspan></text><text class="ts" x="90" y="62" text-anchor="middle">deploy, RA<tspan>G</tspan> Engine,</text><text class="ts" x="90" y="77" text-anchor="middle">evaluation, platform</text></g>
+        <g class="node c-serve"><rect x="910" y="20" width="160" height="262" rx="8"/><text class="t" x="990" y="45" text-anchor="middle">Agent Engine</text><text class="ts" x="990" y="62" text-anchor="middle">managed runtime,</text><text class="ts" x="990" y="77" text-anchor="middle">sessions, memory</text></g>
+        <g class="node c-user"><rect x="190" y="20" width="700" height="52" rx="8"/><text class="t" x="540" y="42" text-anchor="middle">Your agent app (Python)</text><text class="ts" x="540" y="59" text-anchor="middle">instructions, business tools, guardrails, response contract for the front end</text></g>
+        <g class="node c-ai"><rect x="190" y="90" width="700" height="52" rx="8"/><text class="t" x="540" y="112" text-anchor="middle">Agent Development Kit</text><text class="ts" x="540" y="129" text-anchor="middle">LlmAgent · workflow agents · tools · callbacks · sessions · memory · artifacts · streaming · eval · adk web</text></g>
+        <g class="node c-serve"><rect x="190" y="160" width="340" height="52" rx="8"/><text class="t" x="360" y="182" text-anchor="middle">Google Gen A<tspan>I</tspan> SD<tspan>K</tspan></text><text class="ts" x="360" y="199" text-anchor="middle">google-genai · generate_content, function calls</text></g>
+        <g class="node c-store"><rect x="550" y="160" width="340" height="52" rx="8"/><text class="t" x="720" y="182" text-anchor="middle">MC<tspan>P</tspan> Toolbox · Agent2Agent</text><text class="ts" x="720" y="199" text-anchor="middle">tool and agent protocols</text></g>
+        <g class="node c-ai"><rect x="190" y="230" width="340" height="52" rx="8"/><text class="t" x="360" y="252" text-anchor="middle">Gemini on Vertex A<tspan>I</tspan></text><text class="ts" x="360" y="269" text-anchor="middle">or other models via LiteLLM</text></g>
+        <g class="node c-store"><rect x="550" y="230" width="340" height="52" rx="8"/><text class="t" x="720" y="252" text-anchor="middle">Data and services</text><text class="ts" x="720" y="269" text-anchor="middle">BigQuery, AlloyDB, Search, AP<tspan>I</tspan>s</text></g>
+        <path class="edge" d="M540 72 L540 90" marker-end="url(#arrow-e)"/>
+        <path class="edge" d="M360 142 L360 160" marker-end="url(#arrow-e)"/>
+        <path class="edge" d="M720 142 L720 160" marker-end="url(#arrow-e)"/>
+        <path class="edge" d="M360 212 L360 230" marker-end="url(#arrow-e)"/>
+        <path class="edge" d="M720 212 L720 230" marker-end="url(#arrow-e)"/>
+        <path class="edge dash" d="M170 116 L190 116" marker-end="url(#arrow-e)"/>
+        <path class="edge dash" d="M890 116 L910 116" marker-end="url(#arrow-e)"/>
+      </svg>
+      <figcaption>Layer stack. ADK sits between your code and the model / tool protocols. The Vertex AI SDK (left) deploys and manages; Agent Engine (right) hosts the running agent.</figcaption>
+    </figure>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Layer</th><th>Package / product</th><th>Role</th><th>You use it for</th></tr></thead>
+      <tbody>
+        <tr><td>Model SDK</td><td><b>Google Gen AI SDK</b> (<code>google-genai</code>, <code>genai.Client(vertexai=True)</code>)</td><td>One client for Gemini API and Vertex AI</td><td><code>generate_content</code>, streaming, function calling, structured output (<code>response_schema</code>), context caching, embeddings, Live API</td></tr>
+        <tr><td>Platform SDK</td><td><b>Vertex AI SDK</b> (<code>google-cloud-aiplatform</code>, <code>vertexai</code>)</td><td>Platform resources</td><td>Agent Engine create/update, RAG Engine corpora (<code>vertexai.rag</code>), Gen AI evaluation, Vector Search admin. Its old generative-model module is deprecated in favour of google-genai.</td></tr>
+        <tr><td>Agent framework</td><td><b>ADK</b> (<code>google-adk</code>)</td><td>Agent loop and structure</td><td>Agents, multi-agent, tool wrapping, callbacks, sessions / memory / artifacts services, streaming events, <code>adk eval</code>, <code>adk web</code>, <code>adk deploy</code></td></tr>
+        <tr><td>Runtime</td><td><b>Vertex AI Agent Engine</b></td><td>Managed hosting</td><td>Scaling, Sessions, Memory Bank, code execution sandbox, tracing, IAM; works with ADK, LangGraph, LangChain, others</td></tr>
+        <tr><td>Tool protocol</td><td><b>MCP Toolbox for Databases</b></td><td>MCP server for databases</td><td>Define SQL tools in <code>tools.yaml</code> for BigQuery, AlloyDB, Cloud SQL, Spanner; connection pooling and auth handled; consumed by ADK, LangGraph or any MCP client</td></tr>
+        <tr><td>Agent protocol</td><td><b>A2A</b> (Agent2Agent)</td><td>Agent-to-agent calls across teams/frameworks</td><td>Agent cards, task lifecycle; ADK can expose an agent over A2A and consume remote ones</td></tr>
+      </tbody>
+    </table></div>
+    <h3>When to use which</h3>
+    <dl class="kv">
+      <dt>SDK only (google-genai)</dt><dd>Single-call or fixed-pipeline features: summarise, classify, extract to schema, a RAG endpoint with one tool. Lowest latency and dependencies; you write the small loop yourself.</dd>
+      <dt>ADK</dt><dd>Multi-step tool use, several agents, sessions and memory, human approval, evals, and deployment to Agent Engine or Gemini Enterprise. The default for Gemini-centric agents on GCP.</dd>
+      <dt>LangGraph on GCP</dt><dd>You need explicit graph state, checkpointing / time travel, complex branching and durable resumes, or the team already has LangGraph skills. Runs on Agent Engine or Cloud Run with Vertex models; see topic 2 for orchestration patterns.</dd>
+    </dl>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"google-genai is how I talk to the model, the Vertex AI SDK is how I manage platform resources, ADK is how I structure the agent: loop, tools, sub-agents, callbacks, sessions, evals. Agent Engine is where it runs. If the feature is one model call, I don't need ADK; once there are tools, state and several steps, ADK saves me building the loop, the eval harness and the deployment."</p></div>
+  </section>
+
+  <section>
+    <h2>Latency structure and breakdown</h2>
+    <p>All numbers are <b>typical ranges, illustrative</b>, for a same-region deployment. Measure your own with Cloud Trace spans per stage. Interviewers want to hear which stage dominates and what you do about it.</p>
+
+    <h3>(a) RAG request: one answer of ~300 tokens on a Flash-class model</h3>
+    <p>Whole request at p50 ≈ 2.7 s to last token, ≈ 0.65 s to first token:</p>
+    <div class="stack"><span class="c-serve" style="--w:9%">pre-LLM 250 ms</span><span class="c-ai" style="--w:15%">TTFT 400 ms</span><span class="c-ai" style="--w:73%">generate 300 tokens ≈ 2.0 s</span><span class="c-sec" style="--w:3%">screen</span></div>
+    <p>Zoom into the 250 ms before the model:</p>
+    <div class="stack"><span class="c-sec" style="--w:10%">edge 25</span><span class="c-sec" style="--w:20%">Model Armor 50</span><span class="c-store" style="--w:1%"></span><span class="c-ai" style="--w:16%">embed 40</span><span class="c-store" style="--w:10%">search 25</span><span class="c-ai" style="--w:36%">rerank 90 ms</span><span class="c-serve" style="--w:7%">prompt</span></div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Stage</th><th>p50 (typical)</th><th>p95 (typical)</th><th>Notes</th></tr></thead>
+      <tbody>
+        <tr><td>Load Balancer + Cloud Armor + gateway</td><td>10–30 ms</td><td>30–80 ms</td><td>Apigee policies add a few ms each; cold Cloud Run instance adds 1–5 s (avoid with min instances)</td></tr>
+        <tr><td>Auth (JWT verify, cached keys)</td><td>1–5 ms</td><td>10 ms</td><td>Fetching keys per request is a common hidden cost</td></tr>
+        <tr><td>Model Armor (input)</td><td>30–80 ms</td><td>100–200 ms</td><td>Run in parallel with history load and embedding; cancel if it blocks</td></tr>
+        <tr><td>Memorystore cache lookup</td><td>1–3 ms</td><td>5 ms</td><td>Hit returns in &lt; 100 ms end to end</td></tr>
+        <tr><td>Query rewrite (optional, Flash)</td><td>200–500 ms</td><td>1 s</td><td>Only for follow-ups; often the biggest avoidable cost</td></tr>
+        <tr><td>Query embedding</td><td>20–60 ms</td><td>100–150 ms</td><td>Same region as the app</td></tr>
+        <tr><td>Vector Search (dense + sparse)</td><td>10–40 ms</td><td>50–100 ms</td><td>Depends on index size, restricts, replicas</td></tr>
+        <tr><td>Rerank (Ranking API, 50 candidates)</td><td>50–150 ms</td><td>200–300 ms</td><td>Scales with candidates × length; cap both</td></tr>
+        <tr><td>Prompt assembly</td><td>2–20 ms</td><td>30 ms</td><td>Token counting, templating</td></tr>
+        <tr><td>Gemini TTFT, Flash-class</td><td>0.3–0.8 s</td><td>1–2 s</td><td>Grows with input tokens and thinking budget</td></tr>
+        <tr><td>Gemini TTFT, Pro-class</td><td>1–3 s</td><td>4–8 s+</td><td>Thinking adds seconds before the first visible token</td></tr>
+        <tr><td>Token generation</td><td>Flash ~100–250 tokens/s; Pro ~50–120 tokens/s</td><td>Lower under load</td><td>300 tokens ≈ 1.2–3 s on Flash; usually the largest block</td></tr>
+        <tr><td>Model Armor (output, per chunk)</td><td>30–80 ms per chunk</td><td>200 ms</td><td>Pipelined with streaming, so mostly hidden</td></tr>
+        <tr><td>Logging, history write</td><td>0 on path</td><td>0</td><td>Async after the stream; keep CPU allocated or use Cloud Tasks / Pub/Sub</td></tr>
+      </tbody>
+    </table></div>
+    <h4>RAG latency optimisations</h4>
+    <ul>
+      <li>Stream always; measure <b>TTFT</b> and <b>time to last token</b> separately.</li>
+      <li>Parallelise: Model Armor input check, history load and query embedding run concurrently (<code>asyncio.gather</code>).</li>
+      <li>Flash-class by default, low or zero thinking budget for simple Q&amp;A; route hard questions to Pro.</li>
+      <li>Fewer input tokens: rerank and keep top 5, compress chunks, context-cache the system prompt.</li>
+      <li>Shorter answers: <code>max_output_tokens</code> and a "be concise" instruction cut the dominant block directly.</li>
+      <li>Response cache for repeated questions; skip query rewrite on first turns.</li>
+      <li>Same region for Cloud Run, Vector Search, Vertex models; min instances; HTTP/2 keep-alive clients created once.</li>
+      <li>Provisioned Throughput when shared-capacity p95 is unstable at peak.</li>
+    </ul>
+
+    <h3>(b) Conversational BigQuery insights agent: one turn</h3>
+    <p>Typical turn 5–30 s; example p50 ≈ 12 s:</p>
+    <div class="stack"><span class="c-ai" style="--w:12%">plan 1.5 s</span><span class="c-store" style="--w:3%"></span><span class="c-ai" style="--w:17%">SQL gen 2 s</span><span class="c-sec" style="--w:4%">dry</span><span class="c-store" style="--w:33%">BigQuery job 4 s</span><span class="c-serve" style="--w:8%">chart 1 s</span><span class="c-ai" style="--w:20%">summarise 2.4 s</span><span class="c-obs" style="--w:3%"></span></div>
+    <p>Thin slices: schema lookup ≈ 0.4 s, dry run ≈ 0.5 s, framework overhead ≈ 0.4 s.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Stage</th><th>Typical</th><th>Notes</th></tr></thead>
+      <tbody>
+        <tr><td>Session + memory load</td><td>50–300 ms</td><td>Agent Engine Sessions; Memory Bank retrieval adds a similarity search</td></tr>
+        <tr><td>Planning / routing LLM call</td><td>0.8–2 s</td><td>Root agent decides; each transfer is another LLM call</td></tr>
+        <tr><td>Schema lookup (<code>get_table_info</code> or schema retrieval)</td><td>0.2–1 s</td><td>Cache schema per dataset; it rarely changes</td></tr>
+        <tr><td>SQL generation LLM call</td><td>1.5–4 s</td><td>Pro-class or thinking models are slower but more accurate</td></tr>
+        <tr><td>Dry run</td><td>0.2–1 s</td><td>Free; validates syntax and estimates bytes</td></tr>
+        <tr><td>BigQuery execution</td><td>1–10 s+</td><td>Depends on bytes, slots (on-demand shared pool vs reservation), queueing; cache hit ≈ under 1 s</td></tr>
+        <tr><td>Error-fix retry (if SQL fails)</td><td>+3–6 s</td><td>LLM call + rerun; cap at 1–2 retries</td></tr>
+        <tr><td>Chart generation</td><td>0.5–2 s</td><td>Spec generation by LLM + render / upload</td></tr>
+        <tr><td>Insight summarisation LLM call</td><td>1.5–4 s</td><td>Streams to the user</td></tr>
+        <tr><td><b>Total</b></td><td><b>5–30 s</b></td><td>3–6 LLM calls per turn is normal</td></tr>
+      </tbody>
+    </table></div>
+    <h4>Agent latency optimisations</h4>
+    <ul>
+      <li><b>Stream progress events</b> ("Finding tables…", "Running query (2.1 GB)…", "Drawing chart…") from ADK events; perceived latency matters more than total.</li>
+      <li>Fewer LLM hops: deterministic <code>SequentialAgent</code> steps, skip routing for single-purpose apps, combine plan + SQL in one call when simple.</li>
+      <li>Flash for routing and summaries, Pro only for SQL generation.</li>
+      <li>Schema and verified-query retrieval instead of dumping full schemas into the prompt.</li>
+      <li>Pre-aggregated marts, materialized views, partitioning and clustering; BI Engine for hot dashboards; a reservation if on-demand queueing hurts.</li>
+      <li>BigQuery result cache (same SQL text) and an app-level cache for repeated questions.</li>
+      <li>Run independent queries in parallel (<code>ParallelAgent</code>).</li>
+    </ul>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"In RAG, retrieval plus rerank is a few hundred milliseconds and the model is 80 to 90% of the time, mostly output tokens, so I cut tokens and stream. In an agent turn the time goes to three to six sequential LLM calls plus the BigQuery job, so I remove hops with workflow agents, use Flash where I can, make the data cheaper to query, and stream progress so the user never stares at a spinner."</p></div>
+  </section>
+
+  <section>
+    <h2>Cost structure and breakup</h2>
+    <div class="callout warn"><span class="label">Gotcha</span><p>All prices below are <b>illustrative — check current GCP pricing</b> for your region, model version and editions. They are round numbers chosen to show the shape of the bill. Use the formulas with real prices.</p></div>
+    <h3>Fixed vs variable</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Item</th><th>Fixed or variable</th><th>Billing unit (formula)</th><th>Illustrative price</th></tr></thead>
+      <tbody>
+        <tr><td>Gemini tokens</td><td>Variable</td><td>input tokens × p_in + cached tokens × p_cached + output tokens (incl. thinking) × p_out</td><td>Flash-class ~$0.30 / 1M in, ~$2.50 / 1M out; Pro-class ~$1.25–2 / 1M in, ~$10–12 / 1M out; cached input ~10–25% of input price</td></tr>
+        <tr><td>Embeddings</td><td>Variable (ingest + per query)</td><td>tokens × price</td><td>~$0.15 / 1M tokens (gemini-embedding-001); batch cheaper</td></tr>
+        <tr><td>Vector Search deployed index</td><td><b>Fixed</b> (idle cost)</td><td>nodes × hours × node-hour price (+ build per GiB)</td><td>~$0.75 per node-hour → ~$550 per node-month</td></tr>
+        <tr><td>Vertex AI Search</td><td>Variable + storage</td><td>queries / 1,000 × price; GiB indexed</td><td>~$1.50–4 per 1,000 queries by edition / features</td></tr>
+        <tr><td>RAG Engine</td><td>Mostly backend cost</td><td>RagManagedDb tier or Vector Search nodes + embeddings + parsing</td><td>Depends on backend</td></tr>
+        <tr><td>Ranking API</td><td>Variable</td><td>queries / 1,000 × price</td><td>~$1 per 1,000 queries</td></tr>
+        <tr><td>Document AI Layout Parser</td><td>Variable (ingestion)</td><td>pages / 1,000 × price</td><td>~$10 per 1,000 pages</td></tr>
+        <tr><td>BigQuery on-demand</td><td>Variable</td><td>TiB scanned × price (dry runs free)</td><td>~$6.25 per TiB</td></tr>
+        <tr><td>BigQuery Editions</td><td>Fixed-ish (baseline) + autoscale</td><td>slots × hours × slot-hour price</td><td>~$0.04–0.06 per slot-hour (Standard / Enterprise pay-as-you-go)</td></tr>
+        <tr><td>Cloud Run</td><td>Variable (+ min instances fixed)</td><td>vCPU-s + GiB-s (+ requests)</td><td>~$0.000024 per vCPU-s, ~$0.0000025 per GiB-s</td></tr>
+        <tr><td>Agent Engine</td><td>Variable + idle min instances</td><td>vCPU-hours + GiB-hours; Sessions / Memory Bank by usage</td><td>~$0.09 per vCPU-hour, ~$0.01 per GiB-hour</td></tr>
+        <tr><td>Memorystore</td><td><b>Fixed</b></td><td>GB provisioned × hours</td><td>~$0.05 per GB-hour (basic tier)</td></tr>
+        <tr><td>Firestore</td><td>Variable</td><td>reads / writes / deletes per 100k + storage</td><td>Cents per 100k ops</td></tr>
+        <tr><td>Model Armor</td><td>Variable</td><td>tokens screened</td><td>~$0.10 per 1M tokens after free tier</td></tr>
+        <tr><td>Cloud Logging</td><td>Variable</td><td>GiB ingested (beyond free allotment)</td><td>~$0.50 per GiB</td></tr>
+        <tr><td>Network egress</td><td>Variable</td><td>GiB out to internet / cross-region</td><td>Small for text; avoid cross-region model calls</td></tr>
+        <tr><td>Licences</td><td>Fixed per user</td><td>Gemini Enterprise, Looker seats</td><td>Per-user subscription</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>Worked example (a): RAG app, 1M queries / month</h3>
+    <p>Assumptions: 4,000 input tokens per query (system prompt + history + 5 chunks), 400 output tokens, Flash-class model, 2 Vector Search nodes for HA, rerank every query, no cache hits (worst case).</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Line item</th><th>Formula</th><th>Illustrative / month</th></tr></thead>
+      <tbody>
+        <tr><td>Gemini input</td><td>1M × 4,000 = 4B tokens × $0.30 / 1M</td><td>$1,200</td></tr>
+        <tr><td>Gemini output</td><td>1M × 400 = 400M tokens × $2.50 / 1M</td><td>$1,000</td></tr>
+        <tr><td>Vector Search</td><td>2 nodes × 730 h × $0.75</td><td>$1,100</td></tr>
+        <tr><td>Ranking API</td><td>1M / 1,000 × $1</td><td>$1,000</td></tr>
+        <tr><td>Memorystore</td><td>5 GB × 730 h × $0.05</td><td>~$180–200</td></tr>
+        <tr><td>Cloud Run</td><td>min 2 instances + burst, concurrency 60</td><td>~$150</td></tr>
+        <tr><td>Load Balancer + Cloud Armor + API Gateway</td><td>rules + per-request fees</td><td>~$80</td></tr>
+        <tr><td>Model Armor</td><td>~500 tokens screened × 1M = 500M × $0.10 / 1M</td><td>~$50</td></tr>
+        <tr><td>Firestore</td><td>~3 ops per query</td><td>~$40</td></tr>
+        <tr><td>Logging / Trace</td><td>~30 GiB × $0.50 (prompts to BigQuery instead)</td><td>~$30</td></tr>
+        <tr><td>Query embeddings</td><td>1M × 20 tokens × $0.15 / 1M</td><td>~$3</td></tr>
+        <tr><td><b>Total</b></td><td></td><td><b>≈ $4,850 / month ≈ $0.005 per query</b></td></tr>
+        <tr><td>One-off ingestion</td><td>100k pages × $10 / 1,000 (Document AI) + ~150M tokens embedding</td><td>≈ $1,000 + ~$25</td></tr>
+      </tbody>
+    </table></div>
+    <div class="stack"><span class="c-ai" style="--w:45%">Gemini 45%</span><span class="c-store" style="--w:23%">Vector Search 23%</span><span class="c-ai" style="--w:21%">Ranking 21%</span><span class="c-store" style="--w:4%">cache</span><span class="c-serve" style="--w:3%">Run</span><span class="c-obs" style="--w:4%">other</span></div>
+    <p>Read it: Gemini is the biggest variable cost; Vector Search is a <b>fixed</b> cost that dominates at low traffic (at 50k queries/month it would be most of the bill); reranking every query is surprisingly expensive, so rerank only when the top dense score is ambiguous or cap candidates.</p>
+
+    <h3>Worked example (b): BigQuery insights agent, 50k turns / month</h3>
+    <p>Assumptions per turn: planning call (Flash, 6k in / 300 out), SQL generation (Pro, 8k in / 400 out), summary (Flash, 5k in / 600 out); 1.2 queries per turn scanning 5 GB each on on-demand pricing.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Line item</th><th>Formula</th><th>Illustrative / month</th></tr></thead>
+      <tbody>
+        <tr><td>LLM calls</td><td>per turn: Flash (11k × $0.30 + 900 × $2.50) / 1M + Pro (8k × $1.25 + 400 × $10) / 1M ≈ $0.0196 × 50k</td><td>≈ $1,000</td></tr>
+        <tr><td>BigQuery</td><td>50k × 1.2 × 5 GB = 300 TB ≈ 273 TiB × $6.25</td><td>≈ $1,700</td></tr>
+        <tr><td>Agent Engine</td><td>busy vCPU-h + GiB-h + one always-warm instance</td><td>≈ $100</td></tr>
+        <tr><td>Sessions + Memory Bank</td><td>events stored / memories generated</td><td>≈ $50</td></tr>
+        <tr><td>Tools (Cloud Run, Cloud Storage)</td><td>chart / report services</td><td>≈ $30</td></tr>
+        <tr><td>Logging, Model Armor</td><td></td><td>≈ $30</td></tr>
+        <tr><td><b>Total</b></td><td></td><td><b>≈ $2,900 / month ≈ $0.06 per turn</b> (+ Gemini Enterprise / Looker seats if used)</td></tr>
+      </tbody>
+    </table></div>
+    <div class="stack"><span class="c-store" style="--w:58%">BigQuery scan 58%</span><span class="c-ai" style="--w:34%">LLM 34%</span><span class="c-serve" style="--w:4%">Engine</span><span class="c-store" style="--w:2%"></span><span class="c-obs" style="--w:2%"></span></div>
+    <p>Thin slices: Agent Engine ≈ 4%, Sessions + Memory Bank ≈ 2%, tools / logging / Model Armor ≈ 2%.</p>
+    <p>Read it: in a data agent, <b>bytes scanned</b> can outweigh tokens. One un-partitioned query over a 100 TiB table costs ~$625 on-demand, more than a week of LLM spend. Thinking tokens are billed as output and can double the LLM line. A 100-slot Enterprise baseline (100 × 730 × $0.06 ≈ $4,400) only pays off when scan volume is much higher; use autoscaling reservations and compare.</p>
+
+    <h3>Cost-reduction levers</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Lever</th><th>Hits</th><th>Typical effect</th></tr></thead>
+      <tbody>
+        <tr><td>Flash by default, route to Pro only when needed</td><td>LLM</td><td>Large: Pro-class is several times more per token</td></tr>
+        <tr><td>Context caching of system prompt / schema</td><td>LLM input</td><td>Cached tokens billed at a fraction; also cuts TTFT</td></tr>
+        <tr><td>Thinking budget control, <code>max_output_tokens</code></td><td>LLM output</td><td>Output is the most expensive token</td></tr>
+        <tr><td>Fewer, smaller chunks after rerank</td><td>LLM input</td><td>4k → 2k input halves the input line</td></tr>
+        <tr><td>Response cache (Memorystore)</td><td>Everything per query</td><td>Proportional to hit rate (10–40% for FAQ-like traffic)</td></tr>
+        <tr><td>Conditional rerank, cap candidates</td><td>Ranking API</td><td>Can halve rerank cost</td></tr>
+        <tr><td>Right-size Vector Search nodes / shard size; or Vertex AI Search / AlloyDB at low QPS</td><td>Fixed index cost</td><td>Avoid paying for idle nodes</td></tr>
+        <tr><td>Partitioning, clustering, marts, materialized views</td><td>BigQuery</td><td>10–100× fewer bytes</td></tr>
+        <tr><td>Dry-run budget + <code>maximum_bytes_billed</code> + custom quotas per user/day</td><td>BigQuery</td><td>Hard stop on runaway queries</td></tr>
+        <tr><td>Editions reservation when scan volume is steady and high</td><td>BigQuery</td><td>Predictable spend</td></tr>
+        <tr><td>Batch prediction for backfills; skip unchanged docs via hash</td><td>Ingestion</td><td>Batch is discounted; dedupe avoids re-embedding</td></tr>
+        <tr><td>Log sampling, exclusion filters, prompts to BigQuery not Logging</td><td>Logging</td><td>Logging bills per GiB ingested</td></tr>
+        <tr><td>Committed use discounts, Provisioned Throughput at steady load</td><td>Compute / LLM</td><td>Discount for commitment</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
+  <section>
+    <h2>Interview Q&amp;A</h2>
+    <details class="qa"><summary>Walk me through your RAG architecture on GCP. <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>Two planes. Ingestion: Cloud Storage → Eventarc / Pub/Sub → Cloud Run jobs that parse with Document AI Layout Parser, redact with Sensitive Data Protection, chunk, embed with Vertex AI embeddings and upsert into Vector Search with tenant/group restricts; a hash registry makes it idempotent and a dead-letter topic isolates bad files. Serving: Load Balancer + Cloud Armor → Apigee → Cloud Run rag-api → Model Armor → Memorystore cache → query embedding → hybrid Vector Search → Ranking API → Gemini streaming → Model Armor → SSE. Firestore holds history, Cloud Trace holds one span tree per request, a golden set gates releases. VPC Service Controls around the data services, one service account per microservice.</p></div>
+    </details>
+    <details class="qa"><summary>Vertex AI Search vs Vector Search vs RAG Engine vs AlloyDB AI: when do you pick each? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><ul>
+        <li><b>Vertex AI Search:</b> enterprise document search with connectors and document ACLs, fastest to ship, least control, per-query pricing.</li>
+        <li><b>RAG Engine:</b> managed RAG pipeline for Gemini apps with a choice of backend; good middle ground and for prototypes to mid scale.</li>
+        <li><b>Vector Search:</b> large scale, low latency, custom chunking, sparse vectors, fusion and restricts; fixed node cost.</li>
+        <li><b>AlloyDB AI:</b> data already in Postgres, need joins with business tables, RLS and transactional freshness; no per-query fee.</li>
+      </ul><p>I often start with Vertex AI Search or RAG Engine to prove value, then move hot paths to Vector Search when control or unit cost demands it.</p></div>
+    </details>
+    <details class="qa"><summary>Why would you move from BigQuery data agents to ADK? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>When requirements go past "ask a question about these tables": multiple sources (BigQuery + documents + APIs), custom report formats and branded charts, proactive digests, forecasting and anomaly detection, guardrails beyond the platform (byte budgets, SELECT-only, approvals), CI evals, and our own UI or Gemini Enterprise. I'd keep the managed NL→SQL as the <code>ask_data_insights</code> tool at first, so quality doesn't regress, and replace it later if we need cross-source joins or tighter cost control. If the low-code agent meets the need, I wouldn't port; ADK means owning code, evals and on-call.</p></div>
+    </details>
+    <details class="qa"><summary>How do you stop the agent running a $500 query? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><ol>
+        <li><code>before_tool_callback</code> on <code>execute_sql</code>: SELECT-only, single statement, then a <b>dry run</b> to get <code>total_bytes_processed</code>; reject over budget with an error message telling the model to add partition filters.</li>
+        <li><code>maximum_bytes_billed</code> on the job itself as a hard stop (BigQuery fails the job rather than bill above it).</li>
+        <li>BigQuery <b>custom quotas</b> per user and per project per day.</li>
+        <li>Human confirmation above a lower threshold ("This will scan 180 GB, about $1. Run?").</li>
+        <li>Data design: agent only sees partitioned, clustered marts or authorized views, not raw 100 TiB tables.</li>
+        <li>Alerting on bytes billed per agent in Cloud Monitoring; a reservation caps total spend if needed.</li>
+      </ol></div>
+    </details>
+    <details class="qa"><summary>Where does latency go in an agent turn? <span class="tag">Deep dive</span></summary>
+      <div class="answer"><p>Sequential LLM calls (route, plan, SQL, fix, summarise) at 1–4 s each, plus the BigQuery job (1–10 s, more if slots are contended), plus chart generation. A typical turn is 5–30 s. I measure with spans per agent, LLM and tool call, then remove hops (workflow agents instead of LLM routing), use Flash for routing/summaries, retrieve schema instead of stuffing it, pre-aggregate data, and stream progress events so the first feedback arrives within a second.</p></div>
+    </details>
+    <details class="qa"><summary>Agent Engine vs Cloud Run for hosting ADK agents? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p><b>Agent Engine:</b> managed runtime purpose-built for agents, with Sessions, Memory Bank, code execution sandbox, tracing and easy registration in Gemini Enterprise; less infrastructure to own. <b>Cloud Run</b> (or GKE): full control of the container, networking, custom middleware and endpoints, any framework, often simpler for teams already standardised on Cloud Run, and can still use Vertex sessions/memory services. Choose Agent Engine for speed and managed state; Cloud Run when you need custom HTTP APIs, sidecars, specific VPC setups, or to co-locate with existing services. Check region availability and VPC-SC support for Agent Engine in your case.</p></div>
+    </details>
+    <details class="qa"><summary>What does ADK give you that the Gen AI SDK doesn't? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>google-genai is the model client: generate, stream, function declarations, structured output, caching. ADK adds the agent runtime on top: the tool loop, automatic function-tool wrapping, multi-agent (sub-agents, <code>AgentTool</code>, workflow agents), callbacks before/after model and tool, session/state/memory/artifact services, event streaming, the dev UI, <code>adk eval</code>, and deployment to Agent Engine or Cloud Run. For one model call, the SDK is enough.</p></div>
+    </details>
+    <details class="qa"><summary>Explain the cost structure of your RAG app on GCP. <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>Variable: Gemini input + output tokens (output priced several times higher, thinking counts as output), embeddings, Ranking API per query, Model Armor per token, Cloud Run vCPU-seconds, Firestore ops, logging per GiB. Fixed: Vector Search node-hours (paid when idle), Memorystore, min instances. At 1M queries/month with illustrative prices that is about $5k: Gemini ~45%, Vector Search ~23%, rerank ~21%. Levers: Flash routing, context caching, fewer chunks, response cache, conditional rerank, right-sized nodes. Ingestion is a separate one-off line (Document AI per page).</p></div>
+    </details>
+    <details class="qa"><summary>How do you enforce document permissions in GCP RAG? <span class="tag">Deep dive</span></summary>
+      <div class="answer"><p>Capture ACLs at ingestion into the registry and as Vector Search token restricts (<code>tenant</code>, <code>group</code>). At query time build restricts server-side from the verified identity (Identity Platform / IAP token, groups from the directory), never from the client. With Vertex AI Search, enable data source access control and pass the user identity. With AlloyDB, Postgres RLS. Cache keys include the user's group set. Re-sync ACL changes on a schedule and on events. Details in topic 3.</p></div>
+    </details>
+    <details class="qa"><summary>End-user credentials or service account for the BigQuery tool? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>End-user OAuth when data is permissioned per user: row-level security, column-level policy tags and audit logs then apply automatically, and the agent can never see more than the user. The cost is a consent flow and token handling (Gemini Enterprise can manage the authorization). A service account is fine when everyone may see the same curated data: grant it only authorized views or a mart dataset, and <code>bigquery.jobUser</code> on a separate billing project so cost is attributable. Either way, <code>WriteMode.BLOCKED</code> and VPC-SC.</p></div>
+    </details>
+    <details class="qa"><summary>Your insights agent gives wrong numbers sometimes. How do you debug and fix it? <span class="tag">Scenario</span></summary>
+      <div class="answer"><p>Pull the traces of bad turns: which SQL ran, which tables, which filters. Usual causes: wrong join grain (double counting), missing business rule (gross vs net), wrong date logic (fiscal vs calendar), ambiguous question. Fixes: add verified example queries for those metrics, expose a semantic layer (Looker / curated views with defined metrics) instead of raw tables, add a validation step (row counts, sanity ranges) in a <code>SequentialAgent</code>, require the agent to state assumptions, and add the failing questions to the eval set with expected results so CI catches regressions.</p></div>
+    </details>
+    <details class="qa"><summary>How do you evaluate the ADK agent before deploying? <span class="tag">Deep dive</span></summary>
+      <div class="answer"><p><code>adk eval</code> with eval sets: each case has the user turns, the expected tool trajectory (e.g. <code>get_table_info</code> then <code>execute_sql</code>) and a reference answer; metrics include tool-trajectory match and response match. For SQL agents I also execute generated and reference SQL and compare result sets, since different SQL can be equally right. Vertex Gen AI evaluation service for LLM-judged groundedness / helpfulness at scale. Gate CI on no regression vs baseline, plus online feedback and sampled human review after launch. RAGAS-style metrics are in topic 6.</p></div>
+    </details>
+    <details class="qa"><summary>What is the role of MCP Toolbox for Databases vs the ADK BigQuery toolset? <span class="tag">Deep dive</span></summary>
+      <div class="answer"><p>The ADK BigQuery toolset gives generic tools (list datasets, get table info, execute SQL, ask_data_insights, forecast) in-process. MCP Toolbox is a separate MCP server where you declare <b>specific, parameterised SQL tools</b> in <code>tools.yaml</code> (for BigQuery, AlloyDB, Cloud SQL, Spanner and more) with auth and pooling. Use Toolbox when you want curated, safe queries ("get_revenue_by_region(quarter)") shared across agents and frameworks, and generic execute_sql only for exploratory analytics behind guardrails.</p></div>
+    </details>
+    <details class="qa"><summary>How do sessions and Memory Bank differ? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>A <b>session</b> is one conversation: an ordered event log plus a <code>state</code> dict (with <code>user:</code>, <code>app:</code> and <code>temp:</code> prefixes for scope). <b>Memory Bank</b> is long-term memory across sessions: it extracts facts from conversations ("prefers EUR", "owns EMEA region") and retrieves relevant ones by similarity in later sessions. Sessions are for context within a task; memory is for personalisation. Both need retention policies and per-user isolation; memory can be poisoned, so scope what gets written.</p></div>
+    </details>
+    <details class="qa"><summary>How would you add scheduled insight digests? <span class="tag">Scenario</span></summary>
+      <div class="answer"><p>Cloud Scheduler → Workflows or a Cloud Run job that calls the deployed agent with a fixed question list per team ("What changed in weekly revenue by region? Flag anomalies."). The agent uses BigQuery ML (<code>ML.DETECT_ANOMALIES</code>, <code>AI.FORECAST</code>) tools, generates charts and a short summary, and a report tool writes a Doc / Sheet or sends email / chat. Run under a service account with access only to the digest marts, with byte budgets, and store outputs for audit. It turns a pull tool into a push one, which low-code agents can't do.</p></div>
+    </details>
+    <details class="qa"><summary>Where does Gemini Enterprise fit? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>It's the employee-facing front end (formerly Agentspace): enterprise search over connected apps, chat, and an agent gallery. You register your ADK agent deployed on Agent Engine so employees use it with SSO, without you building a UI. Choose a custom web app instead when you need branding, embedded analytics in an existing product, external users or custom interaction patterns. It's licensed per user, which matters in the cost case.</p></div>
+    </details>
+    <details class="qa"><summary>Your RAG p95 latency doubled after a release. What do you check? <span class="tag">Scenario</span></summary>
+      <div class="answer"><p>Compare span breakdowns before and after in Cloud Trace. Common causes: more chunks or longer prompt (TTFT grows with input), a new model or thinking enabled, query-rewrite step added, rerank candidates raised, cold starts after min instances changed, cross-region call introduced, Vector Search replicas under-scaled, Model Armor moved to a blocking position, or shared Gemini capacity under load (429 retries). Fix the stage that moved; roll back via the versioned config if needed.</p></div>
+    </details>
+    <details class="qa"><summary>How do A2A and sub-agents differ in ADK? <span class="tag">Deep dive</span></summary>
+      <div class="answer"><p>Sub-agents run in the same process and share the session; the parent transfers control or calls them as an <code>AgentTool</code>. A2A connects to a separately deployed agent, possibly another team or framework, over HTTP using an agent card and task lifecycle; it has its own identity, scaling and release cycle. Use sub-agents for one app's internal structure, A2A for cross-team reuse (e.g. a finance agent used by several apps).</p></div>
+    </details>
+    <details class="qa"><summary>How do you secure the whole GCP agent platform? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>Identity: Identity Platform / IAP for users, end-user credentials for data tools where possible, one service account per service with least privilege. Network: VPC-SC perimeter around Vertex AI, BigQuery, Cloud Storage; Private Service Connect to Vector Search / AlloyDB; Cloud Armor at the edge. Content: Model Armor on input and output, Sensitive Data Protection at ingestion and on logs. Tools: read-only modes, parameterised tools, approval for side effects. Secrets in Secret Manager. Audit: Cloud Audit Logs + traces with user id. Prompt-injection depth is in topic 6.</p></div>
+    </details>
+  </section>
+
+  <section>
+    <h2>Last-minute cheat sheet</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Topic</th><th>Remember</th></tr></thead>
+      <tbody>
+        <tr><td>Ingestion path</td><td>Cloud Storage → Eventarc / Pub/Sub (+ dead-letter) → Cloud Run jobs: Document AI → chunk → Sensitive Data Protection → embed → Vector Search / AlloyDB; hash registry; blue/green re-index</td></tr>
+        <tr><td>Serving path</td><td>LB + Cloud Armor → Apigee → Cloud Run rag-api → Model Armor → Memorystore → embed → hybrid Vector Search (restricts) → Ranking API → Gemini stream → Model Armor → SSE</td></tr>
+        <tr><td>Agent path</td><td>Gemini Enterprise / web app → gateway → ADK root on Agent Engine → sub-agents → tools (BigQuery toolset / MCP Toolbox, Vertex AI Search, code exec, custom) ; Sessions + Memory Bank; A2A; approvals</td></tr>
+        <tr><td>Embeddings</td><td><code>gemini-embedding-001</code> (multilingual, up to 3072 dims, truncatable) · <code>text-embedding-005</code> (768); task types for doc vs query</td></tr>
+        <tr><td>ADK imports</td><td><code>google.adk.agents.LlmAgent</code> · <code>google.adk.tools</code> · <code>google.adk.tools.bigquery.BigQueryToolset</code> · <code>BigQueryToolConfig(write_mode=WriteMode.BLOCKED)</code> · <code>google.adk.runners.Runner</code> · <code>InMemorySessionService</code> / <code>VertexAiSessionService</code></td></tr>
+        <tr><td>ADK CLI</td><td><code>adk web</code> · <code>adk run</code> · <code>adk api_server</code> · <code>adk eval</code> · <code>adk deploy agent_engine</code> / <code>cloud_run</code></td></tr>
+        <tr><td>Callbacks</td><td>before/after agent, model, tool. Return a value to short-circuit (e.g. dict from <code>before_tool_callback</code> replaces the tool result)</td></tr>
+        <tr><td>SDK roles</td><td>google-genai = model calls · Vertex AI SDK = platform (Agent Engine, RAG Engine, eval) · ADK = agent framework · Agent Engine = runtime</td></tr>
+        <tr><td>RAG latency (typical)</td><td>pre-LLM 150–300 ms · Flash TTFT 0.3–0.8 s · Pro TTFT 1–3 s · 100–250 tokens/s Flash · answer 2–4 s</td></tr>
+        <tr><td>Agent latency (typical)</td><td>3–6 LLM calls · BigQuery 1–10 s · turn 5–30 s · stream progress</td></tr>
+        <tr><td>Fixed costs</td><td>Vector Search node-hours, Memorystore, min instances, reservations, seats</td></tr>
+        <tr><td>Variable costs</td><td>Tokens (output ≫ input), Ranking API, Vertex AI Search queries, BigQuery TiB, Document AI pages, Logging GiB</td></tr>
+        <tr><td>Illustrative unit prices</td><td>Flash ~$0.30 / $2.50 per 1M · BigQuery ~$6.25 / TiB · Ranking ~$1 / 1k · Document AI ~$10 / 1k pages · Logging ~$0.50 / GiB (check current pricing)</td></tr>
+        <tr><td>Worked examples</td><td>RAG 1M queries ≈ $4.9k / month (Gemini 45%, index 23%, rerank 21%) · Insights agent 50k turns ≈ $2.9k (BigQuery 58%, LLM 34%)</td></tr>
+        <tr><td>SQL guardrails</td><td>WriteMode.BLOCKED · SELECT-only · dry run vs budget · <code>maximum_bytes_billed</code> · custom quotas · approval · authorized views / RLS / policy tags</td></tr>
+        <tr><td>Renamed products</td><td>Agentspace → Gemini Enterprise · Agent Builder → AI Applications · Reasoning Engine → Agent Engine · Dialogflow CX → Conversational Agents</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+</main>
+</div>
+<script src="assets/glossary.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

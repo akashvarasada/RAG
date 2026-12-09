@@ -224,3 +224,63 @@ abbr.gl:hover { text-decoration-color: var(--accent); color: var(--accent); }
 #qr-tip .def { display: block; margin-top: 3px; opacity: .85; }
 .qr-glossary td:first-child { white-space: nowrap; }
 @media print { #qr-tip { display: none !important; } abbr.gl { text-decoration: none; } }
+
+/* ---------- Architecture diagrams (inline SVG) ----------
+   <figure class="diagram"><svg viewBox="0 0 W H" role="img" aria-label="...">…</svg><figcaption>…</figcaption></figure>
+   Nodes:  <g class="node c-serve"><rect x y width height rx="8"/><text class="t" x y>Title</text><text class="ts" x y>subtitle</text></g>
+   Groups: <rect class="zone" …/> + <text class="zt" …>Zone label</text>
+   Edges:  <path class="edge" d="M… L…" marker-end="url(#arrow-ID)"/>  (.edge.dash for async / optional)
+           <text class="el" …>edge label</text>   — define <marker id="arrow-ID"> in each svg's <defs> with class="arrowhead" */
+:root {
+  --c-user: #6b7280;  --c-user-bg: #f3f4f6;
+  --c-serve: #2557d6; --c-serve-bg: #e8eefc;
+  --c-ai: #7c3aed;    --c-ai-bg: #f1eafd;
+  --c-store: #0f7b52; --c-store-bg: #e5f4ed;
+  --c-ingest: #b45309; --c-ingest-bg: #fdf1e3;
+  --c-sec: #be123c;   --c-sec-bg: #fde8ec;
+  --c-obs: #0e7490;   --c-obs-bg: #e3f5f8;
+}
+[data-theme="dark"] {
+  --c-user: #9ca3af;  --c-user-bg: #262830;
+  --c-serve: #7aa2ff; --c-serve-bg: #1f2a45;
+  --c-ai: #b79bff;    --c-ai-bg: #2a2340;
+  --c-store: #4fd1a0; --c-store-bg: #17302a;
+  --c-ingest: #f2b45a; --c-ingest-bg: #33281a;
+  --c-sec: #fb7185;   --c-sec-bg: #3a1d25;
+  --c-obs: #5ec8de;   --c-obs-bg: #16313a;
+}
+.diagram { margin: 0 0 20px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px; overflow-x: auto; }
+.diagram svg { display: block; width: 100%; min-width: 760px; height: auto; font-family: var(--font); }
+.diagram figcaption { font-size: 13.5px; color: var(--muted); margin-top: 8px; }
+.diagram .zone { fill: none; stroke: var(--border); stroke-width: 1.5; stroke-dasharray: 6 4; }
+.diagram .zt { fill: var(--muted); font-size: 12px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
+.diagram .node rect { stroke-width: 1.5; }
+.diagram .node .t { font-size: 13px; font-weight: 650; fill: var(--text); }
+.diagram .node .ts { font-size: 11px; fill: var(--muted); }
+.diagram .edge { fill: none; stroke: var(--muted); stroke-width: 1.5; }
+.diagram .edge.dash { stroke-dasharray: 5 4; }
+.diagram .el { font-size: 11px; fill: var(--muted); }
+.diagram .el.num { font-weight: 700; fill: var(--accent); font-size: 12px; }
+.diagram .arrowhead { fill: var(--muted); }
+.diagram .c-user rect   { fill: var(--c-user-bg);   stroke: var(--c-user); }
+.diagram .c-serve rect  { fill: var(--c-serve-bg);  stroke: var(--c-serve); }
+.diagram .c-ai rect     { fill: var(--c-ai-bg);     stroke: var(--c-ai); }
+.diagram .c-store rect  { fill: var(--c-store-bg);  stroke: var(--c-store); }
+.diagram .c-ingest rect { fill: var(--c-ingest-bg); stroke: var(--c-ingest); }
+.diagram .c-sec rect    { fill: var(--c-sec-bg);    stroke: var(--c-sec); }
+.diagram .c-obs rect    { fill: var(--c-obs-bg);    stroke: var(--c-obs); }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 13px; color: var(--muted); margin: 0 0 12px; }
+.legend span::before { content: ""; display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; border: 1.5px solid; }
+.legend .c-user::before   { background: var(--c-user-bg);   border-color: var(--c-user); }
+.legend .c-serve::before  { background: var(--c-serve-bg);  border-color: var(--c-serve); }
+.legend .c-ai::before     { background: var(--c-ai-bg);     border-color: var(--c-ai); }
+.legend .c-store::before  { background: var(--c-store-bg);  border-color: var(--c-store); }
+.legend .c-ingest::before { background: var(--c-ingest-bg); border-color: var(--c-ingest); }
+.legend .c-sec::before    { background: var(--c-sec-bg);    border-color: var(--c-sec); }
+.legend .c-obs::before    { background: var(--c-obs-bg);    border-color: var(--c-obs); }
+/* horizontal stacked bar for latency / cost breakdowns:
+   <div class="stack"><span class="c-serve" style="--w:12%">Gateway 40ms</span>…</div>  (--w is the only inline style allowed) */
+.stack { display: flex; width: 100%; height: 34px; border-radius: 8px; overflow: hidden; border: 1px solid var(--border); margin: 0 0 6px; font-size: 11.5px; }
+.stack span { width: var(--w); display: flex; align-items: center; justify-content: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding: 0 4px; border-right: 1px solid var(--surface); color: var(--text); }
+.stack .c-user { background: var(--c-user-bg); } .stack .c-serve { background: var(--c-serve-bg); } .stack .c-ai { background: var(--c-ai-bg); }
+.stack .c-store { background: var(--c-store-bg); } .stack .c-ingest { background: var(--c-ingest-bg); } .stack .c-sec { background: var(--c-sec-bg); } .stack .c-obs { background: var(--c-obs-bg); }

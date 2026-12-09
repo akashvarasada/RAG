@@ -1,0 +1,566 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>9. Latest Advancements &amp; Staying Current — Quick Revision</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-title="9. Latest Advancements &amp; Staying Current">
+<div class="layout">
+<aside class="sidebar"></aside>
+<main>
+  <h1>Latest Advancements &amp; Staying Current</h1>
+  <p class="subtitle">What changed in AI, agents, RAG, inference, cloud, web and governance from 2024 to 2026, why it matters to an architect, and a repeatable system for keeping up and filtering hype.</p>
+
+  <div class="callout warn"><span class="label">Freshness</span><p>This page reflects knowledge up to roughly <b>mid-2026</b>. The field moves monthly: refresh model names, product status (preview vs GA), prices and regulatory dates before the interview. Where something is uncertain it is hedged ("as of 2025", "check current status"). In the interview, describe <b>trends and mechanisms</b> confidently and name specific versions only if you have verified them recently.</p></div>
+
+  <div class="tldr">
+    <h3>TL;DR — 60-second recap</h3>
+    <ul>
+      <li><b>Reasoning models</b> (OpenAI o-series / GPT-5 thinking, Claude extended thinking, Gemini thinking, DeepSeek-R1) trade test-time compute for accuracy. Most frontier models are now <b>hybrid</b>: one model, a tunable thinking budget / effort level.</li>
+      <li><b>Open-weight models closed most of the gap</b> (DeepSeek, Qwen, Llama, Mistral, Gemma, gpt-oss); many are <b>MoE</b>. Self-hosting is a real option for cost, sovereignty and fine-tuning.</li>
+      <li><b>Long context (1M+ tokens) exists but is not free or perfect</b>: cost, latency and "lost in the middle" degradation. RAG is not dead; it is now one tool an agent calls.</li>
+      <li><b>Agents went mainstream:</b> chains → graphs/agent loops; <b>MCP</b> became the de facto tool/context standard, <b>A2A</b> for agent-to-agent; every hyperscaler and model vendor ships an agent SDK and a managed agent runtime.</li>
+      <li><b>Context engineering</b> (what goes in the window, when, in what shape) replaced "prompt engineering" as the core skill for agents.</li>
+      <li><b>RAG evolved:</b> agentic RAG, contextual retrieval, GraphRAG for global questions, late-interaction / ColPali for visual documents, rerankers by default, vectors inside general-purpose DBs.</li>
+      <li><b>Inference got much cheaper:</b> vLLM/SGLang maturity, speculative decoding, disaggregated prefill/decode, FP8/FP4 on Hopper/Blackwell, prompt caching and batch APIs. Price per token at a given quality fell by orders of magnitude since 2023.</li>
+      <li><b>Cloud:</b> platforms converged on model catalog + agent runtime + guardrails + eval + gateway. Differentiators are now data gravity, identity and governance.</li>
+      <li><b>Web:</b> streaming UIs (RSC / App Router), Vercel AI SDK, generative UI, realtime voice over WebRTC, coding agents and MCP-enabled IDEs.</li>
+      <li><b>Governance:</b> EU AI Act phased in (in force Aug 2024 → prohibitions Feb 2025 → GPAI Aug 2025 → high-risk later, possibly delayed); OWASP LLM Top 10 (2025) + agentic guidance; NIST AI RMF; ISO/IEC 42001.</li>
+      <li><b>Staying current is a system:</b> curated sources, a weekly time box, hands-on spikes against your own eval set, an internal tech radar, and ADRs to record decisions.</li>
+    </ul>
+  </div>
+
+  <section>
+    <h2>How to answer "latest advancements" questions</h2>
+    <p>Interviewers are not testing whether you memorised release notes. They test whether you can <b>separate durable shifts from noise</b> and translate them into architecture decisions. Use the same four-part frame for every trend:</p>
+    <div class="flow">What changed ──► Why it matters (cost / quality / risk / speed) ──► How I'd use it (and the trade-off) ──► Evidence (spike, eval, production)</div>
+    <div class="grid">
+      <div class="card"><h4>Durable shifts</h4><p>Change the cost curve or the abstraction layer: reasoning at test time, MCP as a standard interface, price-per-token collapse, open-weight parity, managed agent runtimes.</p></div>
+      <div class="card"><h4>Incremental</h4><p>Benchmark +2 points, a new framework wrapping the same loop, a renamed product. Note it, don't re-architect for it.</p></div>
+      <div class="card"><h4>Hype signals</h4><p>Demo-only evidence, no eval methodology, benchmark-only claims, "replaces engineers", no pricing or SLA, no security story.</p></div>
+    </div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"I track advancements by asking one question: does this change my cost curve, my quality ceiling or my risk profile? If yes, I run a time-boxed spike against our own eval set and record the decision in an ADR. If not, it goes on the radar as 'assess' and I move on."</p></div>
+  </section>
+
+  <section>
+    <h2>Models: reasoning, open weights, multimodal, long context</h2>
+
+    <h3>Reasoning / thinking models and test-time compute</h3>
+    <p><b>What changed:</b> since late 2024 (OpenAI o1, then o3/o4-mini; DeepSeek-R1 in Jan 2025; Claude 3.7 Sonnet extended thinking in Feb 2025; Gemini 2.x "thinking" models), models are trained with reinforcement learning on verifiable tasks (math, code, tool use) to produce a long internal chain of thought before answering. Accuracy scales with <b>tokens spent at inference</b> ("test-time compute"), not only with parameter count. DeepSeek-R1 showed this works with open weights and RL methods like GRPO (see topic 4).</p>
+    <p><b>Hybrid reasoning budgets:</b> the trend through 2025–2026 is one model with a controllable budget rather than separate "chat" and "reasoning" models: Anthropic <code>thinking.budget_tokens</code>, OpenAI <code>reasoning_effort</code> (low/medium/high), Gemini thinking budget / level. Some products route automatically between fast and thinking modes.</p>
+    <pre><code class="language-python"># Same task, two budgets: measure quality delta vs cost/latency delta on YOUR eval set
+import anthropic
+client = anthropic.Anthropic()
+
+def ask(prompt: str, budget: int | None):
+    kwargs = {"thinking": {"type": "enabled", "budget_tokens": budget}} if budget else {}
+    return client.messages.create(
+        model="claude-sonnet-4-5",          # check current model id
+        max_tokens=(budget or 0) + 2000,     # max_tokens must exceed the thinking budget
+        messages=[{"role": "user", "content": prompt}],
+        **kwargs,
+    )
+
+# OpenAI equivalent (Responses API): client.responses.create(model=..., reasoning={"effort": "low"}, input=...)</code></pre>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Use a reasoning budget when</th><th>Use a fast / standard model when</th></tr></thead>
+      <tbody>
+        <tr><td>Multi-step planning, math, complex code changes, agent planners, hard extraction with cross-field rules</td><td>Classification, routing, short extraction, summarisation, chit-chat, RAG answer synthesis over good context</td></tr>
+        <tr><td>Errors are expensive and latency tolerance is seconds to minutes</td><td>p95 latency budget is &lt; 2–3 s or volume is high</td></tr>
+        <tr><td>An eval shows a clear quality gain</td><td>The eval shows no gain (common for retrieval-bound tasks: bad context is not fixed by thinking)</td></tr>
+      </tbody>
+    </table></div>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Thinking tokens are billed as output tokens and add latency before the first visible token. Raw chain-of-thought is often hidden or summarised by vendors, so don't build features that depend on reading it. Older "let's think step by step" prompting can be redundant or harmful with reasoning models; give goals and constraints, not step scripts.</p></div>
+    <div class="callout tip"><span class="label">Pattern</span><p>Planner/executor split: a reasoning model plans or reviews; a cheap fast model executes steps and tool calls. Often 3–10x cheaper than running everything on the reasoning tier, with most of the quality.</p></div>
+
+    <h3>MoE at the frontier</h3>
+    <p>Mixture-of-Experts (mechanism in topic 4) is now the default architecture for many large models: DeepSeek-V3/R1 (~671B total, ~37B active), Qwen3 MoE variants, Llama 4 Scout/Maverick, Mixtral, gpt-oss; several closed frontier models are widely believed to be MoE. <b>Architect impact:</b> inference cost tracks <i>active</i> parameters, but memory tracks <i>total</i> parameters, so self-hosting a big MoE needs multi-GPU memory even if per-token compute is modest; expert parallelism and good batching matter.</p>
+
+    <h3>Open-weight catch-up</h3>
+    <dl class="kv">
+      <dt>DeepSeek</dt><dd>V3 / R1 (2025) proved near-frontier quality and reasoning with open weights and published training details; MIT-licensed R1.</dd>
+      <dt>Qwen (Alibaba)</dt><dd>Broad family (dense + MoE, coder, VL, embedding/reranker models), mostly Apache-2.0; strong multilingual.</dd>
+      <dt>Llama (Meta)</dt><dd>Llama 3.x and Llama 4 (MoE, multimodal, 2025). Custom community licence with usage restrictions; check terms.</dd>
+      <dt>Mistral</dt><dd>Mixtral, Mistral Small/Medium, Codestral; mix of Apache-2.0 and commercial licences.</dd>
+      <dt>gpt-oss</dt><dd>OpenAI's open-weight reasoning models (Aug 2025, 20B and 120B MoE, Apache-2.0); MXFP4-quantised, the 20B fits on a single consumer-class GPU.</dd>
+      <dt>Gemma (Google)</dt><dd>Small/medium open models (Gemma 2/3, on-device variants); Gemma terms of use.</dd>
+    </dl>
+    <p><b>Why it matters:</b> open weights unlock data residency, air-gapped deployments, fine-tuning, predictable cost at high volume, and vendor-risk hedging. The trade-off is operational burden (GPUs, serving, patching, evals, safety layers) and typically a lag of months behind the closed frontier on the hardest tasks.</p>
+    <div class="callout warn"><span class="label">Gotcha</span><p>"Open weights" is not "open source": training data and code are often not released, and licences differ (MIT/Apache vs custom with acceptable-use or MAU clauses). Legal review of the licence is part of model selection.</p></div>
+
+    <h3>Small language models on device</h3>
+    <p>SLMs (roughly 1–10B parameters: Phi, Gemma, Llama 3.2 1B/3B, Qwen small models, Apple on-device models, Gemini Nano) run on laptops/phones with 4-bit quantisation (GGUF/llama.cpp, MLX, ONNX Runtime, Ollama). Use for privacy-sensitive, offline, low-latency, or high-volume narrow tasks (classification, redaction, routing, autocomplete). Pattern: <b>SLM first, escalate to cloud LLM</b> on low confidence. Fine-tuned SLMs often beat general LLMs on one narrow task.</p>
+
+    <h3>Native multimodality and realtime voice</h3>
+    <p>Frontier models take images, PDFs, audio and (in some cases) video natively, and some emit audio. Realtime speech-to-speech APIs (OpenAI Realtime API, Gemini Live API, Amazon Nova Sonic, among others) replace the ASR → LLM → TTS cascade with one streaming model over WebSocket/WebRTC, cutting latency to conversational levels and preserving tone.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th></th><th>Cascade (ASR → LLM → TTS)</th><th>Speech-to-speech realtime</th></tr></thead>
+      <tbody>
+        <tr><td>Latency</td><td>Higher (three hops)</td><td>Lowest; natural barge-in</td></tr>
+        <tr><td>Control / audit</td><td>Text transcript at every hop, easy guardrails, any LLM</td><td>Harder to inspect and moderate mid-stream; vendor-locked model</td></tr>
+        <tr><td>Cost</td><td>Often cheaper, mix-and-match</td><td>Audio tokens are pricier (check current pricing)</td></tr>
+        <tr><td>Use for</td><td>Regulated contact centres, complex tool use</td><td>Consumer assistants, tutoring, live agents</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>Long context (1M+) and its limits</h3>
+    <p>Gemini offered 1M–2M tokens first; Claude and GPT-4.1-era models also reached ~1M (some as beta or tier-restricted, check current limits). <b>Limits:</b> cost scales linearly with input tokens per call; prefill latency grows (seconds to tens of seconds); recall degrades on multi-hop or "needle among many similar needles" tasks even when single-needle tests look perfect; attention dilution makes instructions weaker. Prompt caching helps the cost of re-sending a static corpus.</p>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"Long context changed the default from 'always chunk' to 'retrieve coarsely, then read generously'. I use whole documents in context when the corpus per question is small and stable, cached; I use RAG when the corpus is large, changes often, needs per-user access control, or I need citations and cost per query under control."</p></div>
+
+    <h3>Release cadence and evaluating a new model quickly</h3>
+    <p>Frontier labs ship a notable model or major update every few weeks. Never re-platform on launch-day benchmarks. Keep a <b>model-agnostic gateway</b> and a <b>golden eval set</b> so evaluating a new model is a one-day job:</p>
+    <pre><code class="language-python"># Minimal "new model day" harness: same golden set, same judge, compare to baseline
+import asyncio, json, time
+from statistics import mean
+
+async def run_case(client, model, case):
+    t0 = time.perf_counter()
+    out = await client.complete(model=model, messages=case["messages"])   # your gateway
+    return {"id": case["id"], "latency": time.perf_counter() - t0,
+            "cost": out.usage.cost_usd, "score": await judge(case, out.text)}
+
+async def evaluate(client, model, cases, concurrency=8):
+    sem = asyncio.Semaphore(concurrency)
+    async def guarded(c):
+        async with sem:
+            return await run_case(client, model, c)
+    rows = await asyncio.gather(*(guarded(c) for c in cases))
+    return {"model": model, "score": mean(r["score"] for r in rows),
+            "p95_latency": sorted(r["latency"] for r in rows)[int(0.95 * len(rows)) - 1],
+            "cost_per_1k": 1000 * mean(r["cost"] for r in rows)}</code></pre>
+    <ol>
+      <li>Read the model/system card: context, modalities, pricing, rate limits, data-retention terms, regions.</li>
+      <li>Run the golden set (quality, format adherence, tool-calling accuracy, refusal rate) vs the current baseline.</li>
+      <li>Measure p50/p95 latency and cost per task, not per token (verbose or thinking models cost more per task).</li>
+      <li>Run the red-team / injection suite (see topic 6).</li>
+      <li>Shadow or canary a slice of traffic; promote via config, not code.</li>
+    </ol>
+  </section>
+
+  <section>
+    <h2>Agentic architectures</h2>
+    <p>Core agent mechanics (ReAct, LangGraph, CrewAI, memory, MCP/A2A protocol details) are in topic 2. This section covers <b>what shifted in the ecosystem</b> and how an architect should position it.</p>
+
+    <h3>From chains to agents and graphs</h3>
+    <p>2023: linear chains (prompt → LLM → parser). 2024: explicit state graphs (LangGraph, LlamaIndex Workflows) with checkpoints and human-in-the-loop. 2025–2026: models got good enough at tool use that <b>simple loops with good tools</b> ("model + tools + loop") beat elaborate hand-coded graphs for open-ended tasks, while deterministic workflows remain the right choice for known processes. The architectural question is now <b>how much autonomy to grant</b>, not which chain library to use.</p>
+    <div class="flow">Workflow (fixed steps) ──► Router / evaluator-optimizer ──► Single agent loop + tools ──► Multi-agent (orchestrator + sub-agents)
+         more predictable, cheaper  ◄──────────────────────────────►  more flexible, costlier, harder to test</div>
+
+    <h3>MCP and A2A as standards</h3>
+    <ul>
+      <li><b>MCP</b> (Anthropic, Nov 2024) became the cross-vendor standard for exposing tools, resources and prompts to models: adopted by OpenAI, Google, Microsoft, IDEs and most agent frameworks during 2025; spec added Streamable HTTP transport and OAuth-based authorisation; governance moved to a Linux Foundation body (Agentic AI Foundation, Dec 2025).</li>
+      <li><b>A2A</b> (Google, Apr 2025; Linux Foundation, Jun 2025): agent-to-agent tasks across vendors/teams via Agent Cards and task lifecycle. Adoption is broader in enterprise platforms than in hand-built systems; check current maturity.</li>
+      <li>Rule of thumb: <b>MCP = agent ↔ tools/data; A2A = agent ↔ agent</b>. Internal multi-agent systems in one codebase often need neither between their own agents.</li>
+    </ul>
+    <div class="callout warn"><span class="label">Gotcha</span><p>MCP standardises the interface, not the trust. Risks: tool poisoning (malicious tool descriptions), over-broad tokens, rug-pull updates of third-party servers, confused-deputy auth. Production MCP means: vetted/pinned server versions, an MCP gateway or registry, per-user OAuth scopes, allow-listed tools per agent, and audit logs.</p></div>
+
+    <h3>Vendor agent SDKs</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>SDK</th><th>Shape</th><th>Notes</th></tr></thead>
+      <tbody>
+        <tr><td>OpenAI Agents SDK</td><td>Agents, tools, handoffs, guardrails, sessions, tracing</td><td>Successor to Swarm (2025); Python and TS; works with other providers via adapters</td></tr>
+        <tr><td>Claude Agent SDK</td><td>The Claude Code agent harness as a library: tools, file system, subagents, hooks, MCP</td><td>Renamed from Claude Code SDK (2025); strong for coding / ops / research agents</td></tr>
+        <tr><td>Google ADK</td><td>Agent Development Kit: LLM and workflow agents, multi-agent, eval, deploy to Vertex AI Agent Engine</td><td>Model-agnostic via LiteLLM; A2A-native</td></tr>
+        <tr><td>Microsoft Agent Framework</td><td>Merges Semantic Kernel and AutoGen ideas: agents + graph workflows, .NET and Python</td><td>Announced Oct 2025 (preview at the time); integrates with Azure AI Foundry</td></tr>
+      </tbody>
+    </table></div>
+    <p><b>Trade-off:</b> vendor SDKs give the fastest path to that vendor's models, hosted tools and runtime; framework-neutral options (LangGraph, LlamaIndex, Pydantic AI) reduce lock-in. A common enterprise stance: neutral orchestration + MCP tools + gateway, so the model and runtime can be swapped.</p>
+
+    <h3>Computer-use, browser, coding and deep-research agents</h3>
+    <dl class="kv">
+      <dt>Computer / browser use</dt><dd>Models operate GUIs from screenshots (Anthropic computer use, OpenAI's computer-using agent / Operator → ChatGPT agent, Gemini computer use, browser-use and Playwright-based agents). Use only where no API exists; slow, brittle and a large injection surface. Sandbox in disposable VMs/containers, no ambient credentials, human confirmation for irreversible actions.</dd>
+      <dt>Coding agents</dt><dd>Claude Code, OpenAI Codex, GitHub Copilot coding agent, Cursor, Gemini CLI and others run multi-step edits, tests and PRs. SWE-bench Verified scores went from ~low teens to well above 50–70% across 2024–2025 (check current). Biggest measurable enterprise productivity use case so far.</dd>
+      <dt>Deep-research agents</dt><dd>Long-running plan → search → read → synthesise loops (OpenAI, Google Gemini, Perplexity, Anthropic Research). Enterprise pattern: same loop over internal search + MCP connectors, with citations and source allow-lists.</dd>
+    </dl>
+
+    <h3>Managed agent runtimes</h3>
+    <p>Hyperscalers now host the agent loop itself, not just the model:</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Runtime</th><th>Provides (capability level)</th></tr></thead>
+      <tbody>
+        <tr><td>AWS Bedrock AgentCore</td><td>Session-isolated runtime for any framework, gateway that turns APIs/Lambdas into MCP tools, identity, memory, code interpreter, browser, observability (GA late 2025)</td></tr>
+        <tr><td>Azure AI Foundry Agent Service</td><td>Hosted agents with Foundry models, tools (search, Logic Apps, MCP, A2A), Entra identity, tracing; branding has been shifting toward "Microsoft Foundry" (check current name)</td></tr>
+        <tr><td>Vertex AI Agent Engine</td><td>Deploy ADK/LangGraph/other agents; managed sessions, memory bank, eval; Agentspace / Gemini Enterprise for end-user agents</td></tr>
+      </tbody>
+    </table></div>
+    <p><b>Buy vs build:</b> managed runtimes solve session isolation, scaling, identity propagation and audit; you accept regional/feature limits and lock-in. Self-host (containers + LangGraph + Postgres checkpointer) when you need portability, on-prem, or unusual control.</p>
+
+    <h3>Context engineering</h3>
+    <p>Term popularised in mid-2025: the discipline of deciding <b>what enters the context window at each step</b>. Techniques: just-in-time retrieval via tools instead of preloading, compaction/summarisation of long histories, structured scratchpads and to-do files, sub-agents with isolated contexts that return condensed results, tool-result truncation, stable prefixes for prompt caching, and fewer but better-described tools (tool overload hurts selection accuracy).</p>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"Most agent failures I've debugged were context failures, not model failures: the right fact wasn't in the window, or it was buried under 40 tool results. So I design context deliberately: just-in-time retrieval, compaction, sub-agents for isolation, and a cache-friendly stable prefix."</p></div>
+
+    <h3>Agent memory products</h3>
+    <p>Dedicated memory layers: Mem0, Zep (temporal knowledge graph), Letta (MemGPT lineage), LangGraph Store / LangMem, plus managed memory in AgentCore and Vertex Agent Engine; vendor chat apps added persistent memory. Design questions: what to store (facts vs episodes vs procedures), who can see it (per-user isolation), how it is corrected or forgotten (GDPR erasure), and memory poisoning risk.</p>
+
+    <h3>Agent evaluation</h3>
+    <p>Moved from single-turn answer grading to <b>trajectory evaluation</b>: task success, tool-call correctness, steps/cost per task, recovery from tool errors, policy violations. Public benchmarks: SWE-bench (coding), τ-bench (tool-agent-user dialogues), GAIA, WebArena/OSWorld (browser/computer), Terminal-Bench. Internally: scenario suites with simulated users and mocked tools, run in CI, plus online sampling of traces (topic 6).</p>
+
+    <h3>Risks</h3>
+    <div class="grid">
+      <div class="card"><h4>Cost</h4><p>Loops multiply tokens: 10–50 calls per task is normal. Cap steps, tokens and dollars per run; cache; route cheap models to easy steps.</p></div>
+      <div class="card"><h4>Reliability</h4><p>Per-step success compounds: 95% per step over 20 steps ≈ 36% end-to-end. Checkpoints, retries, validation, deterministic sub-workflows.</p></div>
+      <div class="card"><h4>Security</h4><p>"Lethal trifecta": private data + untrusted content + an exfiltration channel. Break one leg: least-privilege tools, egress controls, human approval.</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>RAG and data platform advances</h2>
+    <p>Pipeline fundamentals, chunking, hybrid search, ANN indexes and vector DBs are in topic 3. Here: the deltas that changed reference architectures.</p>
+
+    <h3>What shifted</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Advance</th><th>Mechanism</th><th>When it is worth it</th></tr></thead>
+      <tbody>
+        <tr><td>Agentic RAG</td><td>Retrieval exposed as tools; the model decides to search, reformulate, search again, or query SQL/APIs</td><td>Multi-hop and ambiguous questions; costs more calls and latency. Keep single-shot RAG for simple FAQ-style lookups.</td></tr>
+        <tr><td>Contextual retrieval</td><td>LLM writes a short chunk-specific context prefix before embedding/BM25 (Anthropic, Sept 2024; reported large drops in retrieval failures, more with reranking)</td><td>Chunks that lose meaning out of context (contracts, reports). One-time ingest cost, cut with prompt caching.</td></tr>
+        <tr><td>GraphRAG</td><td>Extract entities/relations, cluster into communities, pre-summarise; answer "global" questions over summaries (Microsoft 2024; LazyGraphRAG cuts indexing cost)</td><td>Sensemaking across a corpus ("main themes", relationships). Expensive indexing; overkill for point lookups.</td></tr>
+        <tr><td>Late interaction / ColPali</td><td>Multi-vector token-level matching (ColBERT); ColPali/ColQwen embed page images directly, skipping OCR</td><td>Visually rich PDFs, slides, scans. Higher storage (many vectors per page); use MUVERA-style compression or reranking-only.</td></tr>
+        <tr><td>Rerankers by default</td><td>Cross-encoder or LLM reranker on top-50/100 (Cohere Rerank, Voyage, BGE/Jina/Qwen rerankers)</td><td>Almost always: cheap, big precision gain.</td></tr>
+        <tr><td>Embedding advances</td><td>Matryoshka representation (truncate dims with graceful loss), multilingual and long-context embedders, instruction-tuned and code embedders, binary/int8 quantisation</td><td>Store 256–512 dims for first-pass search, full dims for rescoring; cuts memory 2–8x.</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>Long context vs RAG (2026 view)</h3>
+    <p>Not either/or. Long context <b>raised the floor</b> (fewer chunking disasters, can pass whole docs after retrieval), while RAG still wins on corpus scale, freshness, access control, citations and cost. Typical 2026 design: hybrid retrieval → rerank → pass fewer, larger units (sections or whole docs) into a cached long-context call, with an agent able to fetch more.</p>
+
+    <h3>Vector search inside general-purpose databases</h3>
+    <p>Vectors became a feature, not a product category: Postgres pgvector (+ pgvectorscale), MongoDB Atlas Vector Search, Elasticsearch/OpenSearch, Redis, Oracle 23ai, SQL Server/Azure SQL vector type, Cloud SQL/AlloyDB, and <b>Amazon S3 Vectors</b> (announced 2025) for cheap, large, lower-QPS vector storage. Dedicated DBs (Pinecone, Weaviate, Qdrant, Milvus) still lead on very large scale, advanced filtering performance and features. Default advice: start where your data and access controls already live; move to a dedicated engine when you measure the need.</p>
+
+    <h3>Semantic layers and text-to-SQL</h3>
+    <p>Text-to-SQL accuracy on real enterprise schemas depends far more on <b>metadata</b> than on the model: a semantic layer (dbt Semantic Layer / MetricFlow, Cube, LookML, Snowflake semantic views, Databricks metric views) defines metrics and joins once; the LLM generates queries against that layer. Add query validation (dry-run, row limits, read-only roles, RLS), few-shot verified queries, and clarification questions for ambiguity.</p>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Benchmark text-to-SQL scores (Spider/BIRD) overstate production accuracy. Real failures are semantic: wrong definition of "active customer" or "revenue". Fix definitions in the semantic layer, not in the prompt.</p></div>
+
+    <h3>Lakehouse + AI</h3>
+    <dl class="kv">
+      <dt>Databricks</dt><dd>Mosaic AI (model serving, vector search, agent framework/evaluation), Unity Catalog governing models, tools and data together, AI/BI Genie for text-to-SQL, AI functions in SQL.</dd>
+      <dt>Snowflake Cortex</dt><dd>LLM functions in SQL (complete, summarise, classify), Cortex Search (hybrid retrieval), Cortex Analyst (semantic-model text-to-SQL), Cortex Agents; data does not leave the governance boundary.</dd>
+      <dt>BigQuery / Google</dt><dd>Gemini in BigQuery, <code>ML.GENERATE_TEXT</code> / AI functions, vector search and embeddings in SQL, conversational analytics / data agents.</dd>
+    </dl>
+    <p><b>Why it matters:</b> bringing the model to the governed data (instead of copying data to an AI stack) simplifies lineage, access control and compliance. Trade-off: model choice and agent flexibility are narrower than a custom stack; costs are in warehouse credits and need FinOps attention.</p>
+  </section>
+
+  <section>
+    <h2>Inference and infrastructure</h2>
+    <p>Mechanisms (PagedAttention, continuous batching, prefix caching, speculative decoding, quantisation formats) are in topic 4. Here: the 2024–2026 changes and their architecture impact.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Advance</th><th>What changed</th><th>Architect impact</th></tr></thead>
+      <tbody>
+        <tr><td>vLLM / SGLang maturity</td><td>vLLM V1 engine rewrite (2025), broad model/hardware support; SGLang with RadixAttention prefix reuse and strong structured-output speed; both used in production at scale. TGI moved to maintenance mode (check status).</td><td>Default OSS serving choice is vLLM or SGLang; TensorRT-LLM / NIM where NVIDIA-optimised peak throughput matters.</td></tr>
+        <tr><td>Speculative decoding (EAGLE)</td><td>EAGLE-2/3 draft heads and MTP heads (DeepSeek-V3) give roughly 2–3x decode speedups with identical output distribution</td><td>Big latency win for low-batch interactive traffic; smaller gain at high batch.</td></tr>
+        <tr><td>Disaggregated prefill/decode</td><td>Prefill (compute-bound) and decode (memory-bound) on separate GPU pools with KV-cache transfer (DistServe, Mooncake ideas; supported in vLLM/SGLang/Dynamo)</td><td>Tune TTFT and ITL independently; worth it at large scale, not for a single node.</td></tr>
+        <tr><td>FP8 / FP4</td><td>FP8 standard on Hopper (H100/H200); Blackwell (B200/GB200) adds FP4 (NVFP4, MXFP4)</td><td>~2x throughput per step down in precision with small quality loss; always re-run evals after quantising.</td></tr>
+        <tr><td>NVIDIA Dynamo</td><td>Open-source distributed inference framework (GTC 2025): disaggregated serving, KV-aware routing, KV offload, on top of vLLM/SGLang/TRT-LLM</td><td>Cluster-level orchestration for large self-hosted fleets.</td></tr>
+        <tr><td>Serverless GPUs</td><td>Modal, Baseten, Together, Fireworks, RunPod, Cloud Run GPUs, Azure serverless GPUs; per-second billing</td><td>Bursty or early workloads; watch cold starts (model load time) and egress.</td></tr>
+        <tr><td>Price-per-token collapse</td><td>Cost for a fixed capability level fell by roughly 10x+ per year (2023–2025 estimates); small models now match 2023 frontier quality</td><td>Re-run build-vs-buy and model-routing maths every quarter; yesterday's "too expensive" may be viable.</td></tr>
+        <tr><td>Prompt caching</td><td>Providers discount cached input tokens heavily (typically ~50–90% off) and cut TTFT; automatic (OpenAI, Gemini implicit) or explicit breakpoints (Anthropic, Gemini explicit)</td><td>Put static content first (system prompt, tools, docs), dynamic content last. Huge for agents and RAG over stable corpora.</td></tr>
+        <tr><td>Batch APIs</td><td>Async batch endpoints (OpenAI, Anthropic, Gemini, Bedrock) at ~50% discount, results within 24 h</td><td>Evals, backfills, embeddings, nightly classification, contextual-retrieval ingest.</td></tr>
+      </tbody>
+    </table></div>
+    <div class="callout tip"><span class="label">Tip</span><p>Stack the discounts: batch + caching + a smaller model for the bulk of steps. For offline workloads this routinely cuts cost by an order of magnitude versus naive synchronous calls to a frontier model.</p></div>
+  </section>
+
+  <section>
+    <h2>Cloud platform evolution</h2>
+    <p>Service-by-service mapping is in topic 6. At capability level, AWS, Azure and GCP converged on the same stack; compare them on that stack rather than on product names, which change often.</p>
+    <div class="flow">Model catalog (1st-party + partner + open) ─► Agent runtime &amp; tools (MCP/A2A) ─► Guardrails &amp; safety ─► Eval &amp; tracing ─► Gateway / quotas / FinOps ─► Governance (identity, data, regions)</div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Capability</th><th>AWS</th><th>Azure</th><th>GCP</th></tr></thead>
+      <tbody>
+        <tr><td>Model catalog</td><td>Bedrock (Anthropic, Nova, Llama, Mistral, others)</td><td>Azure OpenAI + Foundry catalog (OpenAI, Mistral, Llama, DeepSeek, Grok, others)</td><td>Vertex AI Model Garden (Gemini, Claude, Llama, open models)</td></tr>
+        <tr><td>Agents</td><td>Bedrock Agents, AgentCore</td><td>Foundry Agent Service, Copilot Studio</td><td>Agent Engine, ADK, Gemini Enterprise / Agentspace</td></tr>
+        <tr><td>Safety</td><td>Bedrock Guardrails</td><td>Content Safety, Prompt Shields</td><td>Model Armor</td></tr>
+        <tr><td>Differentiator</td><td>Breadth, AgentCore, S3/data gravity</td><td>OpenAI models, Entra/M365 integration</td><td>Gemini long context/multimodal, TPUs, BigQuery</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>AI gateways</h3>
+    <p>A single egress point for all model calls: LiteLLM, Portkey, Kong AI Gateway, Cloudflare AI Gateway, Azure APIM GenAI policies, Envoy AI Gateway, plus MCP gateways for tools. Responsibilities: provider abstraction and fallback, auth and key vaulting, per-tenant quotas and budgets, semantic/prompt caching, PII redaction, guardrails, logging and cost attribution. It is the control point that makes "evaluate a new model in a day" possible.</p>
+
+    <h3>Sovereign and regional AI</h3>
+    <p>Demand for in-country processing (EU, Middle East, India, regulated sectors) drove EU data-boundary offerings, regional model endpoints, "sovereign cloud" partnerships, and national AI compute programs. Design implications: check model availability per region (newest models often launch in US regions first), data-residency of logs and caches, cross-region inference settings (e.g. Bedrock cross-region inference profiles), and open-weight self-hosting as the fallback for strict residency.</p>
+
+    <h3>FinOps for AI</h3>
+    <ul>
+      <li>Unit economics: cost per conversation / per resolved ticket / per document, not raw token spend.</li>
+      <li>Levers: model routing, caching, batch, prompt compression, output-length limits, step caps for agents, quantised self-hosting at steady high volume.</li>
+      <li>Capacity: provisioned throughput (PTU, Bedrock provisioned throughput, GSU) vs pay-as-you-go; commit only for stable baseline load.</li>
+      <li>Showback per team/tenant via gateway tags; budgets and alerts; FOCUS-style cost data where the FinOps team uses it.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Web development and developer workflow</h2>
+    <p>Stream-consumption mechanics (EventSource vs fetch streams, Next.js specifics, AI SDK basics) are in topic 7. Here: the direction of travel.</p>
+    <dl class="kv">
+      <dt>React Server Components / App Router</dt><dd>Server-first rendering with Suspense streaming; server actions and route handlers keep API keys and model calls on the server. React 19 made RSC and actions stable. Good fit for streaming LLM output progressively.</dd>
+      <dt>Vercel AI SDK</dt><dd>Provider-agnostic TS toolkit: <code>streamText</code>, <code>generateObject</code>, tool calling, agent loops, UI hooks (<code>useChat</code>); de facto standard for TS LLM front ends (major versions change APIs, check current).</dd>
+      <dt>Generative UI</dt><dd>The model chooses and fills UI components (tool call → render a typed React component) instead of returning markdown. Also MCP-delivered UI (MCP-UI, OpenAI Apps SDK on MCP) where tools return interactive widgets inside chat clients; check current status.</dd>
+      <dt>Realtime voice in the browser</dt><dd>WebRTC from browser straight to the realtime model endpoint using a short-lived ephemeral token minted by your backend; WebSocket for server-to-server. Handle barge-in, echo cancellation, and server-side tool execution.</dd>
+      <dt>AI-assisted coding</dt><dd>From autocomplete (2022) to chat (2023) to agents that edit, run tests and open PRs (2025). Team practices: repo instruction files (CLAUDE.md, AGENTS.md, Copilot instructions), mandatory review and tests for agent PRs, secrets hygiene, measuring cycle time and defect rates rather than lines written.</dd>
+      <dt>MCP-powered IDEs</dt><dd>VS Code/Copilot, Cursor, Windsurf, JetBrains, Claude Code and others act as MCP clients: connect to internal docs, ticketing, DBs and observability. Governance: an approved MCP server list and least-privilege tokens.</dd>
+    </dl>
+    <pre><code>// Generative UI sketch (Vercel AI SDK style, Next.js route handler) — check current API names
+import { streamText, tool } from "ai";
+import { z } from "zod";
+
+export async function POST(req: Request) {
+  const { messages } = await req.json();
+  const result = streamText({
+    model: myModel,                       // provider instance via your gateway
+    messages,
+    tools: {
+      showOrder: tool({
+        description: "Display an order card",
+        inputSchema: z.object({ orderId: z.string() }),
+        execute: async ({ orderId }) =&gt; getOrder(orderId), // client renders &lt;OrderCard/&gt;
+      }),
+    },
+  });
+  return result.toUIMessageStreamResponse();
+}</code></pre>
+  </section>
+
+  <section>
+    <h2>Safety, governance and regulation</h2>
+    <p>Technical defences (prompt injection, guardrails, PII, OWASP item detail) are in topic 6. Here: the frameworks and dates an architect is expected to know.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Framework</th><th>What it is</th><th>Architect takeaway</th></tr></thead>
+      <tbody>
+        <tr><td>OWASP Top 10 for LLM Apps (2025)</td><td>Prompt injection, sensitive info disclosure, supply chain, data/model poisoning, improper output handling, excessive agency, system prompt leakage, vector/embedding weaknesses, misinformation, unbounded consumption</td><td>Use as a design-review checklist. 2025 added system prompt leakage and vector weaknesses; "excessive agency" is the agent headline.</td></tr>
+        <tr><td>OWASP agentic AI guidance</td><td>GenAI Security Project's agentic threats and mitigations work (2025), later an agentic Top 10 list (check current)</td><td>Threats: memory poisoning, tool misuse, privilege compromise, identity spoofing, cascading failures in multi-agent systems.</td></tr>
+        <tr><td>EU AI Act</td><td>Risk-based regulation: prohibited, high-risk, limited (transparency), minimal; plus general-purpose AI (GPAI) model duties</td><td>See timeline below; classify each use case, keep technical documentation, logging and human oversight for high-risk.</td></tr>
+        <tr><td>NIST AI RMF 1.0 (2023) + GenAI Profile (NIST AI 600-1, 2024)</td><td>Voluntary framework: Govern, Map, Measure, Manage</td><td>Common US enterprise backbone for AI risk programs.</td></tr>
+        <tr><td>ISO/IEC 42001 (2023)</td><td>Certifiable AI management system standard (like ISO 27001 for AI)</td><td>Vendors increasingly hold it; procurement asks for it.</td></tr>
+        <tr><td>Model / system cards</td><td>Vendor docs on capabilities, evals, safety testing, limits</td><td>Read before adoption; produce your own system card for internal AI systems.</td></tr>
+        <tr><td>C2PA content credentials</td><td>Signed provenance metadata for media; complemented by watermarking (e.g. Google SynthID)</td><td>Relevant for generated media and the AI Act's transparency/labelling duties; metadata can be stripped, so it is a signal, not proof.</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>EU AI Act timeline</h3>
+    <div class="flow">Aug 2024  Entered into force
+Feb 2025  Prohibited practices banned + AI literacy duty
+Aug 2025  GPAI model obligations (GPAI Code of Practice published Jul 2025); governance bodies, penalties
+Aug 2026  Most remaining obligations incl. Annex III high-risk systems (originally planned)
+Aug 2027  High-risk AI in regulated products (Annex I), legacy GPAI models</div>
+    <div class="callout warn"><span class="label">Gotcha</span><p>In late 2025 the European Commission proposed a "Digital Omnibus" simplification that would delay parts of the high-risk obligations (tied to availability of harmonised standards). Check the current adopted status before quoting dates. Also: the Act applies to providers <i>and</i> deployers whose systems are used in the EU, regardless of where the company is based.</p></div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"I treat governance as architecture, not paperwork: every AI use case gets a risk classification, an owner, a system card, eval evidence and logging by design. That maps cleanly to NIST AI RMF and ISO 42001, and it means an EU AI Act high-risk classification becomes a documentation exercise rather than a re-build."</p></div>
+  </section>
+
+  <section>
+    <h2>How to stay current: a practical system</h2>
+
+    <h3>Sources by type</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Type</th><th>Examples</th><th>Use for / caveat</th></tr></thead>
+      <tbody>
+        <tr><td>Papers</td><td>arXiv (cs.CL, cs.LG, cs.AI), Hugging Face Daily Papers, Papers with Code-style trackers, conference proceedings (NeurIPS, ICLR, ICML)</td><td>Mechanisms early; most papers never matter in production. Read abstract + figures, deep-read only what hits your problem.</td></tr>
+        <tr><td>Vendor changelogs / blogs</td><td>OpenAI, Anthropic, Google DeepMind/Cloud, AWS "What's New", Azure updates, Meta AI, Mistral, NVIDIA technical blog, vLLM/SGLang releases, LangChain/LlamaIndex changelogs</td><td>Ground truth for features, pricing, deprecations. Subscribe via RSS; watch deprecation dates closely.</td></tr>
+        <tr><td>Engineering write-ups</td><td>Anthropic engineering posts, OpenAI cookbook, company blogs on production LLM systems, Simon Willison's blog, Chip Huyen, Eugene Yan, Hamel Husain (evals)</td><td>Best signal-to-noise for practitioners: real trade-offs and failures.</td></tr>
+        <tr><td>Newsletters / podcasts</td><td>The Batch, Import AI, Latent Space, Interconnects, Ahead of AI, Last Week in AI, TLDR AI</td><td>Breadth and weekly digest; don't let them replace primary sources.</td></tr>
+        <tr><td>Leaderboards / benchmarks</td><td>LMArena (human preference), Artificial Analysis (quality/speed/price), MTEB/MMTEB (embeddings), SWE-bench Verified, τ-bench, Aider polyglot, Open LLM leaderboards, BFCL (function calling)</td><td>Shortlisting only. Contamination, benchmark-specific tuning and arena style bias are real; your eval set decides.</td></tr>
+        <tr><td>Community / code</td><td>GitHub trending, Hugging Face trending models, framework Discords, local meetups, conference talks</td><td>Spot adoption early; stars are not production readiness.</td></tr>
+      </tbody>
+    </table></div>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Benchmark contamination: test sets leak into training data, and labs optimise for headline benchmarks. Signals of a trustworthy result: held-out or refreshed tests (e.g. LiveBench, SWE-bench Verified subsets), independent reproduction, reported cost per task, and consistency with your own evals.</p></div>
+
+    <h3>A weekly routine (about 3–4 hours)</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>When</th><th>Activity</th><th>Output</th></tr></thead>
+      <tbody>
+        <tr><td>Daily, 15 min</td><td>Skim RSS (vendor changelogs + 2–3 newsletters), star items</td><td>Inbox of candidates</td></tr>
+        <tr><td>Weekly, 1 h</td><td>Triage starred items: ignore / note / spike; deep-read 1–2 items</td><td>Notes with "impact on us" line</td></tr>
+        <tr><td>Weekly, 1–2 h</td><td>Hands-on spike: new model on our golden set, new library in a sandbox repo</td><td>Numbers: quality, latency, cost</td></tr>
+        <tr><td>Monthly</td><td>Tech radar review with leads; deprecation and pricing check</td><td>Updated radar, ADRs for adopted items</td></tr>
+        <tr><td>Quarterly</td><td>Re-run model routing and build-vs-buy maths; refresh golden set</td><td>Cost/quality report</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>Hands-on spikes and an internal tech radar</h3>
+    <ul>
+      <li>Spikes are <b>time-boxed (1–3 days)</b>, have a written hypothesis ("model X cuts cost 40% at equal quality on support tickets") and end with a keep/kill decision.</li>
+      <li>A shared sandbox repo with the eval harness, gateway config and sample data makes every spike cheap.</li>
+      <li>Internal radar (Thoughtworks-style rings: Adopt / Trial / Assess / Hold), owned by the architecture group, reviewed monthly, each entry linked to evidence.</li>
+    </ul>
+
+    <h3>Hype vs substance checklist</h3>
+    <ol>
+      <li>Is there a reproducible eval, or only a demo video?</li>
+      <li>Does it improve on <i>our</i> tasks, measured on <i>our</i> data?</li>
+      <li>What does it cost per task, and at what latency?</li>
+      <li>Is it GA with an SLA, or preview? What is the deprecation and data-retention policy?</li>
+      <li>What is the security story (auth, isolation, injection, supply chain)?</li>
+      <li>Is it a new capability or a new wrapper around the same loop?</li>
+      <li>What is the exit cost if it disappears or changes licence?</li>
+    </ol>
+
+    <h3>Sharing with the team</h3>
+    <ul>
+      <li>Fortnightly brown-bag / demo: one advancement, one live demo, one "what it means for us".</li>
+      <li>A short internal digest (5 bullets, each with an impact line) in the team channel.</li>
+      <li>ADRs for every adopt/hold decision (template in topic 7), linked from the radar.</li>
+      <li>Rotating "scout" role so learning is distributed, plus pairing on spikes for juniors.</li>
+      <li>Guild or community of practice across teams for prompts, evals and MCP servers.</li>
+    </ul>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"My system is curated primary sources, 15 minutes a day of skimming, one hands-on spike a week against our golden eval set, and a monthly tech radar with ADRs. That turns 'staying current' from reading news into decisions the team can see and challenge."</p></div>
+  </section>
+
+  <section>
+    <h2>Trend radar (late 2026 view)</h2>
+    <p>Example radar for an enterprise Gen AI platform. Rings: <b>Adopt</b> = default choice, <b>Trial</b> = use on real projects with care, <b>Assess</b> = explore in spikes, <b>Hold</b> = don't start new work with it.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Ring</th><th>Item</th><th>One-line reason</th></tr></thead>
+      <tbody>
+        <tr><td>Adopt</td><td>AI gateway in front of all model calls</td><td>Swap models, enforce budgets, log and redact in one place.</td></tr>
+        <tr><td>Adopt</td><td>MCP for tool integration</td><td>Cross-vendor standard; write a tool once, use it from every agent and IDE.</td></tr>
+        <tr><td>Adopt</td><td>Prompt caching + batch APIs</td><td>Large, low-risk cost and latency wins.</td></tr>
+        <tr><td>Adopt</td><td>Hybrid search + reranker as RAG baseline</td><td>Consistently beats dense-only; cheap.</td></tr>
+        <tr><td>Adopt</td><td>Golden-set evals in CI + tracing</td><td>Prerequisite for every other change.</td></tr>
+        <tr><td>Adopt</td><td>Coding agents with review gates</td><td>Measurable productivity; risks are manageable with tests and review.</td></tr>
+        <tr><td>Trial</td><td>Hybrid reasoning budgets per route</td><td>Real gains on planning/hard tasks; must be justified by evals per route.</td></tr>
+        <tr><td>Trial</td><td>Managed agent runtimes (AgentCore / Foundry / Agent Engine)</td><td>Solve isolation, identity, memory; evaluate lock-in and regional limits.</td></tr>
+        <tr><td>Trial</td><td>Contextual retrieval</td><td>Clear retrieval gains for long structured docs at modest ingest cost.</td></tr>
+        <tr><td>Trial</td><td>Open-weight models (MoE, quantised) for high-volume routes</td><td>Cost and sovereignty wins once volume justifies ops burden.</td></tr>
+        <tr><td>Trial</td><td>Vectors in Postgres / existing DB</td><td>Fewer systems, shared access control; graduate when scale demands.</td></tr>
+        <tr><td>Assess</td><td>A2A between teams/vendors</td><td>Promising for cross-org agents; production patterns still forming.</td></tr>
+        <tr><td>Assess</td><td>GraphRAG</td><td>Strong for global questions; indexing cost and maintenance are high.</td></tr>
+        <tr><td>Assess</td><td>ColPali-style visual retrieval</td><td>Great for scanned/visual docs; storage and tooling maturity vary.</td></tr>
+        <tr><td>Assess</td><td>Computer-use / browser agents</td><td>Only where no API exists; reliability and security still limiting.</td></tr>
+        <tr><td>Assess</td><td>Realtime speech-to-speech</td><td>Excellent UX; harder moderation, audit and cost control.</td></tr>
+        <tr><td>Assess</td><td>Disaggregated serving (Dynamo, llm-d-style stacks)</td><td>Pays off only at large self-hosted scale.</td></tr>
+        <tr><td>Hold</td><td>Fine-tuning to inject knowledge</td><td>RAG/long context is cheaper and fresher; fine-tune for behaviour/format.</td></tr>
+        <tr><td>Hold</td><td>Fully autonomous agents with write access and no approval</td><td>Compounding errors and injection risk outweigh the benefit.</td></tr>
+        <tr><td>Hold</td><td>Hard-coding one provider's SDK across services</td><td>Release cadence makes lock-in expensive; go through the gateway.</td></tr>
+        <tr><td>Hold</td><td>Choosing models from leaderboards alone</td><td>Contamination and task mismatch; decide on your own evals.</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
+  <section>
+    <h2>Interview Q&amp;A</h2>
+
+    <details class="qa"><summary>How do you stay updated with the latest advancements in AI? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>I run it as a system, not ad hoc reading. Daily 15 minutes on primary sources via RSS: vendor changelogs (OpenAI, Anthropic, Google, AWS, Azure), framework releases, and two or three practitioner newsletters. Weekly I triage into ignore / note / spike, and do one time-boxed spike: a new model or library run against our golden eval set with quality, latency and cost numbers. Monthly I update an internal tech radar with the leads and write ADRs for anything we adopt or hold. I share via a short digest and fortnightly brown-bags. The filter throughout is: does it change our cost, quality or risk?</p></div>
+    </details>
+
+    <details class="qa"><summary>What recent advancement changed your architecture the most? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>Good answer structure: name one shift, the before/after, and the measured effect. Example: "Standardising tools on MCP behind an AI gateway. Before, each agent had bespoke tool wrappers per provider; after, tools are MCP servers with per-user OAuth scopes, any agent or IDE can use them, and swapping models is a config change. That let us evaluate and switch a high-volume route to a cheaper model in days, cutting cost substantially at equal eval scores." Alternatives: prompt caching (cost/latency), reasoning budgets for planners, or contextual retrieval + reranking (retrieval quality). Always quantify.</p></div>
+    </details>
+
+    <details class="qa"><summary>Long context vs RAG in 2026: is RAG dead? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>No. Long context changed the shape of RAG, not its necessity. Long context wins when the relevant corpus per question is small, stable and cacheable (a contract, a codebase subset, a manual). RAG wins when the corpus is large or changing, needs per-user access control, needs citations, or when cost per query matters, because every call pays for every input token. Long-context recall also degrades on multi-hop and many-similar-needle tasks. The 2026 pattern is hybrid: retrieve and rerank coarsely, pass fewer but larger units into a cached long-context call, and let an agent retrieve more if needed.</p></div>
+    </details>
+
+    <details class="qa"><summary>Is MCP production-ready? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>The protocol is: it is widely adopted across vendors and IDEs, has Streamable HTTP transport and an OAuth-based authorisation spec, and is under neutral Linux Foundation governance. What is not automatically production-ready is the ecosystem of third-party servers. I treat MCP servers like dependencies: vetted and version-pinned, run remotely behind an MCP gateway or registry, per-user scoped tokens, tool allow-lists per agent, input/output logging, and human approval for side-effecting tools. With those controls, yes; installing random community servers with broad tokens, no.</p></div>
+    </details>
+
+    <details class="qa"><summary>Reasoning model vs standard model: when do you use which? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>Reasoning (high thinking budget) for multi-step planning, complex code, math, and hard extraction with cross-field rules, where errors are costly and latency of seconds is acceptable. Standard / low budget for classification, routing, summarisation and RAG synthesis over good context, especially under tight latency or high volume. Thinking tokens are billed as output and delay the first token, and thinking doesn't fix missing context. Since most models are now hybrid, I set the budget per route and justify it with an eval delta; a planner-executor split often gets most of the quality at a fraction of the cost.</p></div>
+    </details>
+
+    <details class="qa"><summary>A new frontier model launched yesterday. Your PM wants to switch. What do you do? <span class="tag senior">Scenario</span></summary>
+      <div class="answer"><ul>
+        <li>Read the model card and terms: pricing, context, regions, data retention, rate limits, GA vs preview.</li>
+        <li>Run our golden set through the gateway: task quality, format adherence, tool-call accuracy, refusal rate, cost per task, p95 latency.</li>
+        <li>Run the injection/red-team suite.</li>
+        <li>If it wins, shadow then canary 5–10% of traffic with online metrics; promote via config; keep the old model as fallback.</li>
+        <li>Record the decision in an ADR. Typical turnaround: one to three days, because the harness already exists.</li>
+      </ul></div>
+    </details>
+
+    <details class="qa"><summary>Are open-weight models good enough for enterprise use now? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>For many workloads, yes: DeepSeek, Qwen, Llama, Mistral, Gemma and gpt-oss cover summarisation, extraction, RAG answering, classification and coding assistance at good quality, typically some months behind the closed frontier on the hardest reasoning and agentic tasks. Choose them for data residency, air-gapped needs, fine-tuning, steady high volume, or vendor-risk hedging. Costs to budget: GPU capacity, serving (vLLM/SGLang), quantisation evals, safety layers, patching and on-call. Also check the licence: MIT/Apache vs custom terms.</p></div>
+    </details>
+
+    <details class="qa"><summary>What is context engineering and how is it different from prompt engineering? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>Prompt engineering is wording a single instruction. Context engineering is designing everything the model sees at each step of a multi-step system: system prompt, tool definitions, retrieved data, memory, prior tool results and their format. Techniques include just-in-time retrieval through tools, compaction of long histories, sub-agents with isolated contexts, truncating tool outputs, structured scratchpads, a minimal well-described tool set, and stable prefixes for caching. It matters because agent quality is dominated by whether the right information is in the window, uncluttered.</p></div>
+    </details>
+
+    <details class="qa"><summary>Vendor agent SDK or a framework like LangGraph? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>Vendor SDKs (OpenAI Agents SDK, Claude Agent SDK, Google ADK, Microsoft Agent Framework) are fastest when you are committed to that vendor's models, hosted tools and runtime, and they get new features first. Neutral frameworks (LangGraph, LlamaIndex, Pydantic AI) give explicit state, checkpointing and portability. My usual enterprise stance: neutral orchestration or a thin internal layer, tools as MCP servers, models behind a gateway, and tracing via OpenTelemetry. That keeps the expensive parts (tools, evals, data) portable even if the loop library changes.</p></div>
+    </details>
+
+    <details class="qa"><summary>Should we use a managed agent runtime (AgentCore, Foundry Agent Service, Vertex Agent Engine)? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>Use one when you need per-session isolation, identity propagation to tools, managed memory and observability quickly, and you are already standardised on that cloud. Self-host when you need multi-cloud portability, on-prem, unusual network controls, or features the runtime lacks in your region. Evaluate: framework support, session limits and duration, regional availability, pricing model, how identity/OAuth to tools works, and export of traces. Most of these runtimes accept LangGraph/other framework code, which reduces lock-in to the runtime layer.</p></div>
+    </details>
+
+    <details class="qa"><summary>Your agent costs 10x more than planned in production. What changed and what do you do? <span class="tag senior">Scenario</span></summary>
+      <div class="answer"><ul>
+        <li>Diagnose from traces: steps per task, tokens per step, cache hit rate, retries, which model tier each step used.</li>
+        <li>Common causes: loops without step caps, tool results stuffed into context, cache-busting dynamic content at the top of the prompt, reasoning budget on every step.</li>
+        <li>Fixes: step/token/dollar caps per run, compaction and truncation, stable prefix for prompt caching, route easy steps to a small model, batch offline parts, dedupe retrieval.</li>
+        <li>Put budgets and alerts at the gateway per tenant so it can't happen silently again.</li>
+      </ul></div>
+    </details>
+
+    <details class="qa"><summary>What changed in RAG over the last two years? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>Retrieval became a tool an agent calls (agentic RAG) rather than a fixed pre-step. Contextual retrieval adds chunk-level context before indexing, notably cutting retrieval failures. GraphRAG handles global sensemaking questions. Late-interaction and ColPali-style models retrieve visually rich pages without OCR. Rerankers became standard, embeddings gained Matryoshka truncation and better multilingual support, and vector search moved into general-purpose databases including S3 Vectors. Long context lets us pass bigger units after retrieval.</p></div>
+    </details>
+
+    <details class="qa"><summary>What inference advances should an architect know, even when using APIs? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>Prompt caching (big input discounts and lower TTFT if the prefix is stable), batch APIs (~50% off for async work), and the general price-per-token collapse that makes quarterly re-evaluation of model choice worthwhile. If self-hosting: vLLM or SGLang as engines, FP8 on Hopper and FP4 on Blackwell, speculative decoding (EAGLE/MTP) for interactive latency, and disaggregated prefill/decode via NVIDIA Dynamo or similar only at large scale. These change cost and latency enough to change build-vs-buy decisions.</p></div>
+    </details>
+
+    <details class="qa"><summary>Walk me through the EU AI Act timeline and what it means for us. <span class="tag">Basics</span></summary>
+      <div class="answer"><p>In force August 2024. Prohibited practices (e.g. social scoring, manipulative systems, untargeted facial scraping) and the AI literacy duty applied from February 2025. GPAI model obligations from August 2025, supported by a Code of Practice. Most high-risk obligations were scheduled for August 2026, with product-embedded high-risk in 2027, though the Commission proposed delays in late 2025, so I'd verify the current status. For us: inventory and classify use cases, most enterprise assistants are limited-risk (transparency: tell users they are talking to AI, label generated content); HR, credit, education and critical-infrastructure uses may be high-risk and need risk management, data governance, logging, human oversight and documentation. It applies if the system is used in the EU, regardless of where we are.</p></div>
+    </details>
+
+    <details class="qa"><summary>How do you tell hype from substance? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>I ask for evidence in order: reproducible evals beyond a demo; independent reproduction; performance on our tasks and data; cost per task and latency; GA status, SLA and deprecation policy; security story; and exit cost. I also ask whether it is a new capability or a new wrapper. Reasoning models and prompt caching passed this quickly with measurable gains; many "autonomous agent" frameworks did not, because the underlying loop and its failure modes were unchanged.</p></div>
+    </details>
+
+    <details class="qa"><summary>How much do you trust leaderboards like LMArena or SWE-bench? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>For shortlisting only. LMArena measures human preference in open chat, which is influenced by style, length and formatting. Static benchmarks suffer contamination and targeted optimisation; SWE-bench Verified is better curated but still a specific Python repo distribution. MTEB is useful for embeddings but domain and language matter. I look at several sources, prefer refreshed or held-out benchmarks, weight cost and latency (Artificial Analysis helps), and make the decision on our own golden set.</p></div>
+    </details>
+
+    <details class="qa"><summary>Should we let coding agents open PRs on our repos? <span class="tag">Scenario</span></summary>
+      <div class="answer"><p>Yes, with guardrails. Repo instruction files (AGENTS.md / CLAUDE.md), sandboxed execution without production secrets, agents limited to branches and PRs, the same CI and required human review as human PRs, SAST and dependency scanning, and clear ownership of the merged code. Start with well-scoped tasks (tests, migrations, small bugs, docs) and measure cycle time, review time and defect rate. Watch for review fatigue and subtle correctness issues in large diffs.</p></div>
+    </details>
+
+    <details class="qa"><summary>How would you add realtime voice to our web app? <span class="tag">Scenario</span></summary>
+      <div class="answer"><p>Backend mints a short-lived ephemeral token; the browser connects over WebRTC directly to the realtime speech-to-speech endpoint (OpenAI Realtime or Gemini Live, for example), so audio doesn't hairpin through our servers. Tools are declared in the session and executed server-side, with results sent back. Handle barge-in, turn detection, transcripts for audit, and moderation on transcripts. If the domain is regulated or tool-heavy, I'd consider a cascade (ASR → LLM → TTS) for control and auditability at some latency cost.</p></div>
+    </details>
+
+    <details class="qa"><summary>What are the main security risks of the new agentic stack? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>Indirect prompt injection through anything the agent reads (web pages, emails, documents, tool descriptions), tool poisoning and supply-chain risk in MCP servers, excessive agency (broad tokens, write access without approval), memory poisoning that persists across sessions, identity confusion in multi-agent and A2A setups, and unbounded consumption. The mitigation principle is to break the lethal trifecta: never combine private data, untrusted input and an exfiltration path without a control in between. Concretely: least-privilege per-user tokens, tool allow-lists, egress controls, approval for side effects, sandboxed execution, and full tracing. OWASP LLM Top 10 (2025) and its agentic guidance are the checklists.</p></div>
+    </details>
+
+    <details class="qa"><summary>How do you bring your team along with fast-moving AI changes? <span class="tag">Leadership</span></summary>
+      <div class="answer"><p>A rotating scout role and a shared sandbox with the eval harness so anyone can run a spike; fortnightly brown-bags with a live demo and an "impact on us" slide; a monthly radar review where seniors and juniors argue placements; ADRs so decisions and their evidence are visible; and pairing juniors on spikes. I also protect focus: not every release deserves attention, and the radar explicitly says what we are ignoring.</p></div>
+    </details>
+  </section>
+
+  <section>
+    <h2>Last-minute cheat sheet</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Topic</th><th>Remember</th></tr></thead>
+      <tbody>
+        <tr><td>Reasoning models</td><td>o1 (late 2024) → DeepSeek-R1 (Jan 2025, open, GRPO) → Claude extended thinking, Gemini thinking; now hybrid budgets (<code>budget_tokens</code>, <code>reasoning_effort</code>). Thinking tokens billed as output.</td></tr>
+        <tr><td>MoE</td><td>Cost ∝ active params, memory ∝ total params. DeepSeek-V3 ~671B total / ~37B active.</td></tr>
+        <tr><td>Open weights</td><td>DeepSeek, Qwen, Llama, Mistral, Gemma, gpt-oss (Aug 2025, 20B/120B, Apache-2.0). Open weights ≠ open source; check licence.</td></tr>
+        <tr><td>Long context</td><td>~1M+ tokens available; cost linear in input, latency up, multi-hop recall degrades. Cache static prefixes.</td></tr>
+        <tr><td>Protocols</td><td>MCP (Nov 2024, tools/resources/prompts, LF AAIF Dec 2025). A2A (Apr 2025, agent ↔ agent, LF Jun 2025).</td></tr>
+        <tr><td>Agent SDKs</td><td>OpenAI Agents SDK · Claude Agent SDK · Google ADK · Microsoft Agent Framework (SK + AutoGen).</td></tr>
+        <tr><td>Managed runtimes</td><td>Bedrock AgentCore · Azure AI Foundry Agent Service · Vertex AI Agent Engine.</td></tr>
+        <tr><td>Agent reliability</td><td>0.95<sup>20</sup> ≈ 0.36. Cap steps/tokens/$; checkpoints; trajectory evals.</td></tr>
+        <tr><td>RAG deltas</td><td>Agentic RAG, contextual retrieval, GraphRAG (global Qs), ColPali (visual docs), rerank by default, Matryoshka dims, vectors in Postgres/Mongo/Elastic/S3 Vectors.</td></tr>
+        <tr><td>Text-to-SQL</td><td>Semantic layer + verified examples + read-only role + dry-run. Benchmarks overstate real accuracy.</td></tr>
+        <tr><td>Inference</td><td>vLLM V1 / SGLang; EAGLE spec decoding ~2–3x; disaggregated prefill/decode; FP8 Hopper, FP4 Blackwell; NVIDIA Dynamo (2025).</td></tr>
+        <tr><td>Cost levers</td><td>Prompt caching (~50–90% off cached input), batch (~50% off, ≤24 h), routing, step caps. Price per capability ~10x cheaper per year.</td></tr>
+        <tr><td>Cloud stack</td><td>Catalog → agent runtime → guardrails → eval/tracing → gateway/FinOps → governance.</td></tr>
+        <tr><td>Web</td><td>RSC streaming, Vercel AI SDK, generative UI, WebRTC + ephemeral token for realtime voice, MCP in IDEs, AGENTS.md/CLAUDE.md.</td></tr>
+        <tr><td>EU AI Act</td><td>Aug 2024 in force · Feb 2025 prohibitions + literacy · Aug 2025 GPAI · Aug 2026 / Aug 2027 high-risk (delays proposed, verify).</td></tr>
+        <tr><td>Frameworks</td><td>OWASP LLM Top 10 (2025) · NIST AI RMF 1.0 + AI 600-1 · ISO/IEC 42001 (2023) · C2PA provenance.</td></tr>
+        <tr><td>Staying current</td><td>15 min/day skim · weekly spike on golden set · monthly radar · ADRs · brown-bags.</td></tr>
+        <tr><td>Leaderboards</td><td>LMArena (preference), Artificial Analysis (price/speed), MTEB (embeddings), SWE-bench Verified, τ-bench, BFCL. Shortlist only; contamination.</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+</main>
+</div>
+<script src="assets/glossary.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

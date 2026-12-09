@@ -5,8 +5,12 @@
     ["02-agentic-ai-orchestration.html", "2. Agentic AI & Multi-Agent"],
     ["03-rag-data-pipelines.html", "3. RAG & Data Pipelines"],
     ["04-llm-internals-finetuning-inference.html", "4. LLM Internals, Fine-Tuning & Inference"],
+    ["05-ai-integration-langchain.html", "5. AI Model Integration & LangChain"],
     ["06-llmops-cloud-observability-security.html", "6. LLMOps: Cloud, Observability & Security"],
     ["07-fullstack-integration-leadership.html", "7. Full-Stack Integration & Leadership"],
+    ["08-cloud-scalability-resilience-monitoring.html", "8. Scalability, Resilience, Cost & Monitoring"],
+    ["09-latest-advancements.html", "9. Latest Advancements & Staying Current"],
+    ["10-gcp-rag-agent-architecture.html", "10. GCP RAG & Agent Architecture"],
   ];
 
   // ---- theme ----
@@ -55,7 +59,7 @@
     const keys = Object.keys(G).sort(function (a, b) { return b.length - a.length; });
     const alt = keys.map(function (k) { return k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }).join("|");
     const re = new RegExp("(?<![\\w.])(" + alt + ")(s?)(?!\\w)", "g");
-    const SKIP = "pre, code, script, style, abbr, .qr-glossary";
+    const SKIP = "pre, code, script, style, abbr, svg, .qr-glossary";
     const used = new Set();
     const walker = document.createTreeWalker(main, NodeFilter.SHOW_TEXT, {
       acceptNode: function (n) {

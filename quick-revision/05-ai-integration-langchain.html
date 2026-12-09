@@ -1,0 +1,835 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>5. AI Model Integration &amp; LangChain — Quick Revision</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-title="5. AI Model Integration &amp; LangChain">
+<div class="layout">
+<aside class="sidebar"></aside>
+<main>
+  <h1>AI Model Integration &amp; LangChain</h1>
+  <p class="subtitle">Wrapping Gen AI models behind FastAPI/Flask (provider SDKs, gateways, routing, long-running jobs, caching, batch, multimodal), LangChain 1.x core (Runnables/LCEL, structured output, tools, create_agent + middleware), LlamaIndex basics, framework choice, and serving chains/graphs with streaming.</p>
+
+  <div class="tldr">
+    <h3>TL;DR — 60-second recap</h3>
+    <ul>
+      <li><b>Layering</b>: router (HTTP, auth, validation, streaming) → service (prompt, tools, business rules) → <b>provider adapter</b> (one interface, many SDKs). Business code never imports a vendor SDK directly.</li>
+      <li><b>Clients</b>: create async SDK clients once in <code>lifespan</code>, set explicit timeouts, let the SDK retry 429/5xx (default <code>max_retries=2</code> in OpenAI and Anthropic SDKs), add a fallback model above that.</li>
+      <li><b>Providers</b>: OpenAI (Responses API + Chat Completions), Anthropic Messages (<code>max_tokens</code> required, content blocks), Azure OpenAI (deployment name = model, Entra ID auth, v1 API), Bedrock <b>Converse</b> (one schema for all Bedrock models), Google Gen AI SDK (<code>google-genai</code>, same client for Gemini API and Vertex AI).</li>
+      <li><b>Self-hosted</b>: vLLM, Ollama, TGI, SGLang expose <b>OpenAI-compatible</b> <code>/v1/chat/completions</code>, so you only change <code>base_url</code>. <b>LiteLLM</b> = one <code>completion()</code> for 100+ providers, plus a proxy/gateway with virtual keys, budgets, fallbacks.</li>
+      <li><b>Flask</b> is sync WSGI: one request ties up one worker/thread for the whole LLM call. Async views do not add concurrency. Stream with a generator + <code>stream_with_context</code>; scale with Gunicorn gthread/gevent; migrate hot paths to FastAPI or Quart.</li>
+      <li><b>Complex problems</b>: tool-calling loop with step/cost limits, structured extraction with schema + validation, multimodal content blocks, <b>202 + job id</b> for anything over ~30 s, provider <b>Batch APIs</b> (~50% off, ≤24 h) for offline work.</li>
+      <li><b>Prompt caching</b>: OpenAI is automatic for prompts ≥1,024 tokens (stable prefix first); Anthropic needs <code>cache_control</code> breakpoints (5 min default TTL, 1 h option, reads ~0.1× price). Put static content first, variable content last.</li>
+      <li><b>LangChain 1.x</b> (Oct 2025): slim <code>langchain</code> (agents, <code>init_chat_model</code>, middleware), <code>langchain-core</code> (Runnables, messages, tools), partner packages (<code>langchain-openai</code>…), legacy chains moved to <code>langchain-classic</code>.</li>
+      <li><b>Runnable</b> protocol: <code>invoke/ainvoke/stream/astream/batch/abatch/astream_events</code>; compose with <code>|</code>, <code>RunnableParallel</code>, <code>RunnablePassthrough.assign</code>, <code>RunnableLambda</code>; harden with <code>with_retry</code>, <code>with_fallbacks</code>, <code>configurable_fields</code>.</li>
+      <li><code>with_structured_output(PydanticModel)</code> beats output parsers when the model supports native structured output / tool calling. <code>create_agent(model, tools, middleware=[...])</code> is the 1.x agent, built on LangGraph.</li>
+      <li><b>LlamaIndex</b>: Documents → Nodes → Index → Query/Chat engine, global <code>Settings</code>. Pick it when the hard part is data ingestion and retrieval.</li>
+      <li><b>Serving</b>: LangServe is legacy. Use plain FastAPI + <code>astream(stream_mode="messages")</code> / <code>astream_events(version="v2")</code> with per-request <code>config</code> (<code>thread_id</code>, metadata, tags), or LangGraph Platform / LangSmith Deployment.</li>
+    </ul>
+  </div>
+
+  <section>
+    <h2>Integration architecture: FastAPI service wrapping Gen AI models</h2>
+    <p>The job: expose AI capabilities (chat, extraction, summarisation, agent tasks) as a stable, typed, observable HTTP API, while the models behind it change every quarter. FastAPI basics, async internals and SSE mechanics are in topic 1; this section is about the AI-specific structure.</p>
+    <div class="flow">Client ─► [Router: /v1/chat, /v1/extract, /v1/jobs]   auth, rate limit, Pydantic I/O, SSE
+             │
+             ▼
+         [Service layer]  prompt templates (versioned), tool registry, guardrails, business rules
+             │
+             ▼
+         [Model gateway / adapter]  LLMProvider protocol ── routing, fallback, retries, budgets
+             │            │              │              │               │
+          OpenAI     Anthropic     Azure OpenAI     Bedrock Converse   vLLM/Ollama (OpenAI-compatible)
+             │
+             └──► tracing (OTel / LangSmith / Langfuse), token + cost metering per tenant (topic 6)</div>
+    <dl class="kv">
+      <dt>Router</dt><dd>HTTP concerns only: request/response models, auth (JWT/API key), per-tenant rate limits, choose streaming vs JSON, map domain errors to HTTP codes (422 validation, 429 upstream throttling, 502/503 provider failure, 504 timeout).</dd>
+      <dt>Service</dt><dd>The use case: assemble messages from a versioned prompt (topic 7), call retrieval (topic 3), run the tool loop, validate output. Testable without HTTP.</dd>
+      <dt>Adapter</dt><dd>Normalises vendor differences: message format (OpenAI <code>messages</code> vs Anthropic <code>system</code> + content blocks vs Bedrock Converse), tool-call shape, streaming events, usage fields, error types. Returns your own <code>Completion</code> / <code>Chunk</code> dataclasses.</dd>
+    </dl>
+    <h3>Provider adapter with clients reused via lifespan</h3>
+<pre><code class="language-python">from contextlib import asynccontextmanager
+from typing import Protocol, AsyncIterator
+from fastapi import FastAPI, Request
+from openai import AsyncOpenAI
+from anthropic import AsyncAnthropic
+
+class LLMProvider(Protocol):
+    async def complete(self, messages: list[dict], **kw) -&gt; str: ...
+    def stream(self, messages: list[dict], **kw) -&gt; AsyncIterator[str]: ...
+
+class OpenAIProvider:
+    def __init__(self, client: AsyncOpenAI, model: str):
+        self.client, self.model = client, model
+    async def complete(self, messages, **kw) -&gt; str:
+        r = await self.client.chat.completions.create(model=self.model, messages=messages, **kw)
+        return r.choices[0].message.content
+    async def stream(self, messages, **kw):
+        s = await self.client.chat.completions.create(model=self.model, messages=messages,
+                                                      stream=True, **kw)
+        async for ev in s:
+            if ev.choices and ev.choices[0].delta.content:
+                yield ev.choices[0].delta.content
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    oai = AsyncOpenAI(timeout=30.0, max_retries=2)               # one pooled client per process
+    local = AsyncOpenAI(base_url="http://vllm:8000/v1", api_key="EMPTY", timeout=60.0)
+    ant = AsyncAnthropic(timeout=60.0, max_retries=2)
+    app.state.providers = {"fast": OpenAIProvider(oai, "gpt-4.1-mini"),
+                           "local": OpenAIProvider(local, "meta-llama/Llama-3.3-70B-Instruct")}
+    yield
+    await oai.close(); await local.close(); await ant.close()
+
+app = FastAPI(lifespan=lifespan)
+
+def provider(request: Request, tier: str = "fast") -&gt; LLMProvider:
+    return request.app.state.providers[tier]</code></pre>
+    <div class="callout tip"><span class="label">Tip</span><p>Model names are config, not code. Keep a registry (YAML / DB / feature flag) mapping a <b>logical name</b> (<code>"extract-default"</code>) to provider + model + params. You can then switch or A/B a model without a deploy.</p></div>
+
+    <h3>Provider SDKs: what differs</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Provider</th><th>Python package / call</th><th>Quirks worth knowing</th></tr></thead>
+      <tbody>
+        <tr><td><b>OpenAI</b></td><td><code>openai</code>: <code>client.responses.create(model, input, tools)</code> (newer, stateful option, built-in tools) or <code>client.chat.completions.create(model, messages)</code></td><td>Responses API is the recommended API for new work; Chat Completions remains supported and is the de facto cross-vendor standard. Structured output via <code>.parse(...)</code> with a Pydantic model. Default SDK timeout 10 min (set your own).</td></tr>
+        <tr><td><b>Anthropic</b></td><td><code>anthropic</code>: <code>client.messages.create(model, max_tokens, system, messages, tools)</code></td><td><code>max_tokens</code> is required; <code>system</code> is a top-level parameter, not a message; content is a list of typed blocks (<code>text</code>, <code>image</code>, <code>document</code>, <code>tool_use</code>, <code>tool_result</code>); roles must alternate; <code>stop_reason</code> tells you why it stopped (<code>end_turn</code>, <code>tool_use</code>, <code>max_tokens</code>).</td></tr>
+        <tr><td><b>Azure OpenAI</b></td><td><code>openai</code>: <code>AzureOpenAI(azure_endpoint, api_version, azure_ad_token_provider)</code>, or the newer <b>v1 API</b> with plain <code>OpenAI(base_url="https://&lt;res&gt;.openai.azure.com/openai/v1/")</code></td><td><code>model=</code> is your <b>deployment name</b>; prefer Entra ID (<code>DefaultAzureCredential</code> + <code>get_bearer_token_provider</code>) over keys; quotas per deployment (TPM/RPM), PTU for reserved capacity; content filter can return a refusal / 400 you must handle.</td></tr>
+        <tr><td><b>AWS Bedrock</b></td><td><code>boto3.client("bedrock-runtime").converse(modelId, messages, system, inferenceConfig, toolConfig)</code> / <code>converse_stream</code></td><td><b>Converse API</b> = one request/response schema for every Bedrock model (Claude, Llama, Mistral, Nova…), including tool use. boto3 is sync: use a thread (<code>asyncio.to_thread</code>) or <code>aioboto3</code>. Use cross-region <b>inference profiles</b> (<code>us.anthropic...</code>) for capacity. IAM auth, not API keys.</td></tr>
+        <tr><td><b>Google</b></td><td><code>google-genai</code>: <code>genai.Client()</code> (Gemini API key) or <code>genai.Client(vertexai=True, project, location)</code>; <code>client.models.generate_content(...)</code>, async under <code>client.aio</code></td><td>The unified Google Gen AI SDK replaces <code>google-generativeai</code> and the <code>vertexai.generative_models</code> module (deprecated 2025). Structured output via <code>response_mime_type="application/json"</code> + <code>response_schema</code>. Vertex uses ADC / service accounts.</td></tr>
+        <tr><td><b>Self-hosted</b></td><td><code>openai</code> SDK with <code>base_url</code>: vLLM (<code>vllm serve</code>, port 8000), Ollama (<code>:11434/v1</code>), TGI Messages API, SGLang, LM Studio</td><td>"OpenAI-compatible" is never 100%: check tool calling (vLLM needs <code>--enable-auto-tool-choice --tool-call-parser ...</code>), <code>response_format</code>/guided decoding, usage in streams, and the model's chat template.</td></tr>
+      </tbody>
+    </table></div>
+<pre><code class="language-python"># Bedrock Converse (sync boto3, so run it in a thread from async code)
+import asyncio, boto3
+brt = boto3.client("bedrock-runtime", region_name="us-east-1")
+
+def _converse(prompt: str) -&gt; str:
+    r = brt.converse(
+        modelId="us.anthropic.claude-sonnet-4-5-20250929-v1:0",   # inference profile id (example)
+        system=[{"text": "You are a precise assistant."}],
+        messages=[{"role": "user", "content": [{"text": prompt}]}],
+        inferenceConfig={"maxTokens": 512, "temperature": 0.2},
+    )
+    return r["output"]["message"]["content"][0]["text"]   # usage in r["usage"]
+
+answer = await asyncio.to_thread(_converse, "Summarise our refund policy")
+
+# Google Gen AI SDK, same code for Gemini API or Vertex AI
+from google import genai
+from google.genai import types
+g = genai.Client(vertexai=True, project="my-proj", location="us-central1")
+resp = await g.aio.models.generate_content(
+    model="gemini-2.5-flash", contents="Classify: 'my card was charged twice'",
+    config=types.GenerateContentConfig(temperature=0, max_output_tokens=200))
+print(resp.text)</code></pre>
+
+    <h3>LiteLLM: unified client and gateway</h3>
+    <p>Two modes. <b>SDK</b>: <code>litellm.acompletion(model="anthropic/claude-...", messages=...)</code> translates OpenAI-format calls to 100+ providers and returns OpenAI-shaped responses (including <code>usage</code> and cost via <code>completion_cost</code>). <b>Proxy (LLM gateway)</b>: a separate server speaking the OpenAI API, with virtual keys per team/tenant, budgets, TPM/RPM limits, fallbacks, load balancing across deployments, caching, logging callbacks (Langfuse, OTel…).</p>
+<pre><code class="language-python">from litellm import Router
+
+router = Router(
+    model_list=[
+        {"model_name": "chat-default", "litellm_params": {"model": "azure/gpt-4-1-mini-eu",
+            "api_base": "https://x.openai.azure.com", "api_version": "2024-10-21"}},
+        {"model_name": "chat-default", "litellm_params": {"model": "openai/gpt-4.1-mini"}},  # load-balanced
+        {"model_name": "chat-backup",  "litellm_params": {"model": "anthropic/claude-haiku-4-5"}},
+    ],
+    fallbacks=[{"chat-default": ["chat-backup"]}],
+    num_retries=2, timeout=30,
+)
+r = await router.acompletion(model="chat-default",
+                             messages=[{"role": "user", "content": "hi"}])</code></pre>
+    <div class="callout warn"><span class="label">Gotcha</span><p>A unified client hides <b>differences that matter</b>: provider-specific features (Anthropic <code>cache_control</code>, OpenAI Responses built-in tools, Gemini grounding) may be passed through, partially mapped, or dropped. Lowest-common-denominator prompts also behave differently per model. Keep an eval per model you route to; don't assume a fallback model gives equivalent answers.</p></div>
+
+    <h3>Model routing</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Strategy</th><th>How</th><th>Use when</th></tr></thead>
+      <tbody>
+        <tr><td>Static by task</td><td>Registry maps endpoint/use case to a model (extraction → small model, reasoning → frontier)</td><td>Default; predictable cost and evals per route</td></tr>
+        <tr><td>Complexity / cascade</td><td>Cheap model first; escalate on low confidence, failed validation, or a classifier saying "hard"</td><td>High volume where most requests are easy</td></tr>
+        <tr><td>Tenant / region / compliance</td><td>Route EU tenants to EU deployments, regulated data to self-hosted or private endpoints</td><td>Data residency, contracts</td></tr>
+        <tr><td>Fallback / failover</td><td>On 429/5xx/timeout, next deployment or provider; circuit breaker opens after N failures</td><td>Availability SLOs</td></tr>
+        <tr><td>Load balance</td><td>Spread across deployments/regions by remaining TPM or latency</td><td>Quota-bound workloads (Azure TPM, Bedrock quotas)</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>Timeouts and retries</h3>
+    <ul>
+      <li><b>Timeouts</b>: set connect (~5 s) and read separately; for streaming, the read timeout is the gap between chunks, so add an overall deadline (<code>asyncio.timeout</code>) too. Never rely on SDK defaults (10 min for OpenAI/Anthropic).</li>
+      <li><b>Retry</b> 408/409/429/5xx/connection errors with exponential backoff + jitter, honouring <code>Retry-After</code>. <b>Do not retry</b> 400/401/403/422 or content-filter refusals.</li>
+      <li><b>One retry layer per concern</b>: SDK retries transient errors; your fallback layer switches model; the client (frontend/job) retries the whole request. Stacked retries at every layer multiply load during an outage (3 × 3 × 3 = 27 calls).</li>
+      <li><b>Streaming</b>: you can only transparently retry before the first token is sent to the client; after that, surface an error event.</li>
+      <li><b>Idempotency</b>: accept an <code>Idempotency-Key</code> header for expensive or side-effecting endpoints and cache the result by key.</li>
+    </ul>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"I put every model behind a provider-agnostic adapter or a gateway like LiteLLM, with logical model names in config. Clients are created once per process with explicit timeouts; the SDK handles transient retries, a routing layer handles fallback to another deployment or provider, and every route has its own eval so switching models is a measured decision, not a hope."</p></div>
+  </section>
+
+  <section>
+    <h2>Flask specifics for AI services</h2>
+    <p>Flask is WSGI: <b>one request occupies one worker thread/process for its whole duration</b>. LLM calls are 1–60 s of waiting on I/O, so capacity = number of worker threads, not CPU. That is the core trade-off versus FastAPI's event loop (topic 1).</p>
+    <h3>Flask async views: what they really do</h3>
+    <ul>
+      <li>Supported since Flask 2.0 with <code>pip install "flask[async]"</code> (asgiref). Each async view runs in a thread with <b>its own event loop for that request</b>.</li>
+      <li>You can <code>await asyncio.gather(...)</code> <i>inside</i> one request (fan-out to three models in parallel), but the worker is still blocked for the request, so there is <b>no extra request concurrency</b>.</li>
+      <li>A shared async client created at import time is bound to a different loop. Create async clients per request or just use the sync SDK clients, which are thread-safe to share.</li>
+      <li>No background tasks that outlive the request, no WebSockets in core Flask.</li>
+    </ul>
+    <h3>Streaming tokens from Flask</h3>
+<pre><code class="language-python">from flask import Flask, Response, request, stream_with_context
+from openai import OpenAI
+import json
+
+app = Flask(__name__)
+client = OpenAI(timeout=60, max_retries=2)        # sync client, shared across threads
+
+@app.post("/v1/chat/stream")
+def chat_stream():
+    body = request.get_json()
+    user = request.headers.get("X-User")          # request context needed inside the generator
+
+    @stream_with_context                           # keeps request/app context alive while streaming
+    def gen():
+        stream = client.chat.completions.create(model="gpt-4.1-mini", stream=True,
+                                                messages=body["messages"], user=user)
+        for ev in stream:
+            if ev.choices and ev.choices[0].delta.content:
+                yield f"data: {json.dumps({'delta': ev.choices[0].delta.content})}\n\n"
+        yield "data: [DONE]\n\n"
+
+    return Response(gen(), mimetype="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})</code></pre>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Without <code>stream_with_context</code>, touching <code>request</code> inside the generator raises "Working outside of request context", because the view has already returned. Also: Gunicorn's <b>sync worker</b> default <code>--timeout 30</code> kills long streams, and nginx buffers responses unless you send <code>X-Accel-Buffering: no</code> or set <code>proxy_buffering off</code>.</p></div>
+    <h3>Gunicorn worker models for LLM traffic</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Worker</th><th>Concurrency</th><th>Fit for LLM calls</th></tr></thead>
+      <tbody>
+        <tr><td><code>sync</code> (default)</td><td>1 request per process</td><td>Poor: a 20 s call blocks the process. Fine only for tiny traffic.</td></tr>
+        <tr><td><code>gthread</code> (<code>--threads 16</code>)</td><td>workers × threads</td><td>Good default: I/O releases the GIL; e.g. <code>-w 4 --threads 16</code> ≈ 64 concurrent calls. Memory grows per thread lightly.</td></tr>
+        <tr><td><code>gevent</code> / <code>eventlet</code></td><td>Hundreds–thousands of greenlets per process</td><td>High concurrency for sync code via monkey-patching; must patch before importing SDKs; C extensions or gRPC can block the hub. eventlet is in maintenance mode.</td></tr>
+        <tr><td><code>uvicorn.workers.UvicornWorker</code></td><td>Event loop</td><td>Only for ASGI apps (FastAPI/Quart), not Flask.</td></tr>
+      </tbody>
+    </table></div>
+    <h3>When Flask is still fine, and the migration path</h3>
+    <ul>
+      <li><b>Fine</b>: internal tools, low QPS, an existing Flask monolith adding one or two AI endpoints, work that is already pushed to a queue (Flask just enqueues and returns 202).</li>
+      <li><b>Move</b> when you need many concurrent streams, WebSockets, or heavy fan-out per request.</li>
+      <li><b>Path</b>: (1) put long work on a queue first; (2) build new AI endpoints in FastAPI and route by path at the gateway/ingress (strangler pattern); (3) or mount the Flask app inside FastAPI (<code>a2wsgi</code> / Starlette <code>WSGIMiddleware</code>) for one deployable; (4) <b>Quart</b> (Pallets' asyncio re-implementation of the Flask API) when you want Flask idioms on ASGI with minimal rewrite.</li>
+    </ul>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"Flask can serve LLM traffic, but its capacity is your thread count, since each call parks a worker for seconds. I run it with gthread or gevent workers, stream with generators plus stream_with_context, and push anything long onto a queue. For high-concurrency streaming I put new endpoints on FastAPI beside it and migrate route by route rather than doing a big-bang rewrite."</p></div>
+  </section>
+
+  <section>
+    <h2>Patterns for complex problems</h2>
+    <h3>Tool-calling loop inside an endpoint</h3>
+    <p>Mechanism and tool design are in topic 2; here is the endpoint-level shape with the safeguards an interviewer expects: step limit, per-tool timeout, errors returned to the model, parallel execution, and an allow-list.</p>
+<pre><code class="language-python">import asyncio, json
+from fastapi import APIRouter, HTTPException
+router = APIRouter()
+
+TOOLS = {"get_order": get_order, "search_kb": search_kb}         # async functions, allow-list
+TOOL_SPECS = [...]                                               # JSON Schemas (strict: true)
+
+async def run_tool(call) -&gt; dict:
+    fn = TOOLS.get(call.function.name)
+    try:
+        if fn is None:
+            raise ValueError(f"unknown tool {call.function.name}")
+        args = json.loads(call.function.arguments)
+        out = await asyncio.wait_for(fn(**args), timeout=10)
+    except Exception as e:                                       # tell the model, don't crash
+        out = {"error": str(e)[:500]}
+    return {"role": "tool", "tool_call_id": call.id, "content": json.dumps(out)[:8000]}
+
+@router.post("/v1/assist")
+async def assist(req: AssistRequest, llm=Depends(get_client)) -&gt; AssistResponse:
+    messages = [{"role": "system", "content": SYSTEM}, *req.messages]
+    for step in range(6):                                        # hard step budget
+        r = await llm.chat.completions.create(model="gpt-4.1", messages=messages,
+                                              tools=TOOL_SPECS, tool_choice="auto")
+        msg = r.choices[0].message
+        if not msg.tool_calls:
+            return AssistResponse(answer=msg.content, steps=step)
+        messages.append(msg.model_dump(exclude_none=True))
+        messages += await asyncio.gather(*(run_tool(c) for c in msg.tool_calls))
+    raise HTTPException(status_code=422, detail="step budget exhausted")</code></pre>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Every tool call must get a tool result message with the matching id before the next model call, or the provider returns 400. Side-effecting tools (refund, email) need an approval gate and idempotency keys, because the model can call them twice. Tools act with the <b>end user's</b> permissions, not the service account's (topic 6).</p></div>
+
+    <h3>Structured extraction endpoints</h3>
+    <ul>
+      <li>Response model = Pydantic schema; use native structured outputs (OpenAI <code>.parse(...)</code> / strict JSON schema, Gemini <code>response_schema</code>, Anthropic structured outputs on newer models or forced tool use) so the JSON is schema-valid by construction.</li>
+      <li>Then validate <b>semantics</b> (business rules, cross-field checks) and retry once with the validation error fed back; return 422 with partial results if still invalid.</li>
+      <li>Add <code>Optional</code> fields + an explicit "not found" value so the model is not forced to invent data. Include a <code>confidence</code> or evidence/quote field for human review queues.</li>
+      <li>For long documents: chunk, extract per chunk in parallel (semaphore-bounded), then merge/deduplicate in code.</li>
+    </ul>
+<pre><code class="language-python">from pydantic import BaseModel, Field
+class Invoice(BaseModel):
+    vendor: str
+    invoice_number: str | None = Field(description="null if not present")
+    total: float = Field(ge=0)
+    currency: str = Field(pattern=r"^[A-Z]{3}$")
+
+@router.post("/v1/extract/invoice", response_model=Invoice)
+async def extract_invoice(doc: DocIn, llm=Depends(get_client)):
+    r = await llm.chat.completions.parse(
+        model="gpt-4.1-mini", response_format=Invoice, temperature=0,
+        messages=[{"role": "system", "content": "Extract invoice fields. Never guess."},
+                  {"role": "user", "content": doc.text}])
+    msg = r.choices[0].message
+    if msg.refusal:
+        raise HTTPException(422, msg.refusal)
+    return msg.parsed</code></pre>
+
+    <h3>Multimodal inputs (images, PDFs)</h3>
+    <ul>
+      <li>Messages become <b>lists of content parts</b>: OpenAI <code>{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}</code> (or an https URL) and file inputs for PDFs; Anthropic <code>{"type": "image", "source": {...}}</code> and <code>{"type": "document", "source": {"type": "base64", "media_type": "application/pdf", ...}}</code>; Gemini <code>types.Part.from_bytes(data, mime_type)</code>; Bedrock Converse <code>image</code>/<code>document</code> blocks.</li>
+      <li>Cost: images are billed as tokens (depends on resolution/tiles); PDFs are often processed as text + page images, so a 100-page PDF can be many tens of thousands of tokens. Downscale images, select pages, or parse first (topic 3) and send only relevant parts.</li>
+      <li>Reuse uploaded files across calls with provider <b>Files APIs</b> (OpenAI Files, Anthropic Files API, Gemini Files) instead of re-sending base64 each time.</li>
+    </ul>
+
+    <h3>File uploads in FastAPI</h3>
+<pre><code class="language-python">from fastapi import UploadFile, File
+MAX = 20 * 1024 * 1024
+ALLOWED = {"application/pdf", "image/png", "image/jpeg"}
+
+@router.post("/v1/documents", status_code=202)
+async def upload(file: UploadFile = File(...)):          # needs python-multipart
+    head = await file.read(8)
+    if not (head.startswith(b"%PDF") or head.startswith(b"\x89PNG") or head[:3] == b"\xff\xd8\xff"):
+        raise HTTPException(415, "unsupported type")      # check magic bytes, not just content_type
+    await file.seek(0)
+    key = await store_streaming(file, max_bytes=MAX)      # stream to S3/GCS/Blob in chunks
+    job_id = await enqueue("analyse_document", key)
+    return {"job_id": job_id, "status_url": f"/v1/jobs/{job_id}"}</code></pre>
+    <div class="callout tip"><span class="label">Tip</span><p>For large files, skip the API server: issue a <b>pre-signed upload URL</b> (S3 / GCS signed URL / Azure SAS), let the client upload directly to object storage, and trigger processing from the storage event or a follow-up call.</p></div>
+
+    <h3>Long-running jobs</h3>
+    <div class="flow">POST /v1/jobs ──► validate, persist job(status=queued) ──► enqueue ──► 202 Accepted
+                                                                     Location: /v1/jobs/{id}
+worker ──► status=running ──► progress events (Redis pub/sub) ──► result to DB/object store ──► status=succeeded|failed
+client ──► GET /v1/jobs/{id} (poll, with Retry-After)   or   GET /v1/jobs/{id}/events (SSE progress)   or   webhook callback (HMAC-signed)</div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Tool</th><th>Model</th><th>Pick when</th></tr></thead>
+      <tbody>
+        <tr><td>FastAPI <code>BackgroundTasks</code></td><td>Runs after the response in the same process</td><td>Fire-and-forget seconds-long work (send email, log). <b>Not durable</b>: lost on restart/deploy.</td></tr>
+        <tr><td><b>Celery</b></td><td>Mature distributed task queue (Redis/RabbitMQ), retries, beat scheduler, chords</td><td>Default for Python shops; sync workers (async SDK calls need a loop wrapper)</td></tr>
+        <tr><td><b>RQ</b></td><td>Simple Redis queue</td><td>Small teams, simple jobs</td></tr>
+        <tr><td><b>Arq</b></td><td>asyncio-native Redis queue</td><td>Async codebase making many concurrent LLM calls per worker</td></tr>
+        <tr><td><b>Temporal</b></td><td>Durable workflows: event-sourced history, activities with retries, timers, signals</td><td>Multi-step, hours-to-days processes, human approvals, exactly-once-ish orchestration</td></tr>
+        <tr><td>Cloud queues</td><td>SQS + Lambda/ECS, Pub/Sub + Cloud Run, Service Bus + Functions</td><td>Serverless, managed scaling, dead-letter queues</td></tr>
+      </tbody>
+    </table></div>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Holding an HTTP connection open for minutes fails in practice: load balancers and gateways time out (often 30–120 s idle), mobile clients drop, and deploys kill in-flight work. Anything that can exceed ~30 s should be a job with persisted state, an idempotent worker (at-least-once delivery means it may run twice) and a dead-letter queue.</p></div>
+
+    <h3>Provider Batch APIs for offline workloads</h3>
+    <ul>
+      <li><b>OpenAI Batch</b>: upload a JSONL file (<code>purpose="batch"</code>), <code>client.batches.create(input_file_id, endpoint="/v1/chat/completions", completion_window="24h")</code>; ~50% cheaper, separate rate-limit pool; results as JSONL keyed by <code>custom_id</code>.</li>
+      <li><b>Anthropic Message Batches</b>: <code>client.messages.batches.create(requests=[{"custom_id", "params"}])</code>; ~50% cheaper, most finish within an hour, max 24 h; can combine with prompt caching.</li>
+      <li><b>Bedrock batch inference</b> (S3 in/out, ~50% of on-demand price), <b>Vertex AI batch prediction</b> for Gemini (BigQuery or GCS in/out), Azure OpenAI Global Batch.</li>
+      <li>Use for: evals, backfills, document enrichment, nightly summarisation, embeddings re-index. Not for anything a user waits for.</li>
+    </ul>
+
+    <h3>Prompt caching vs response caching</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th></th><th>Provider prompt (prefix) caching</th><th>Your response caching</th></tr></thead>
+      <tbody>
+        <tr><td>What is cached</td><td>The model's processed prefix (KV cache) for identical leading tokens</td><td>The final answer for an identical (or semantically similar) request</td></tr>
+        <tr><td>Saves</td><td>Input cost (cached tokens ~0.1×–0.5× price depending on provider/model) and TTFT on long prompts</td><td>The whole call: cost and latency go to ~0</td></tr>
+        <tr><td>OpenAI</td><td>Automatic for prompts ≥1,024 tokens; matched in 128-token increments; optional <code>prompt_cache_key</code> to improve hit routing; check <code>usage.prompt_tokens_details.cached_tokens</code></td><td rowspan="3">Exact-match cache in Redis keyed by hash(model, prompt version, normalised input, params); semantic cache (embedding similarity, e.g. LiteLLM / GPTCache / Redis vector) only for FAQ-like traffic, with a high threshold and tenant-scoped keys. Only cache with <code>temperature=0</code>-style deterministic use cases.</td></tr>
+        <tr><td>Anthropic</td><td>Explicit <code>cache_control: {"type": "ephemeral"}</code> on up to 4 breakpoints (tools → system → messages order); 5-min TTL refreshed on hit, 1-h TTL option; writes cost ~1.25× (5 min) or 2× (1 h), reads ~0.1×; minimum cacheable length ~1,024–4,096 tokens depending on model; check <code>usage.cache_read_input_tokens</code></td></tr>
+        <tr><td>Gemini / Bedrock</td><td>Gemini implicit caching on 2.5+ models plus explicit <code>client.caches.create</code> with TTL; Bedrock <code>cachePoint</code> blocks for supported models</td></tr>
+      </tbody>
+    </table></div>
+<pre><code class="language-python">resp = await anthropic.messages.create(
+    model="claude-sonnet-4-5", max_tokens=1024,
+    system=[{"type": "text", "text": LONG_POLICY_MANUAL,            # static, large: cache it
+             "cache_control": {"type": "ephemeral"}}],
+    messages=[{"role": "user", "content": question}],               # variable part last
+)
+print(resp.usage.cache_creation_input_tokens, resp.usage.cache_read_input_tokens)</code></pre>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Anything that changes the prefix breaks the cache: a timestamp or user name in the system prompt, reordered or edited tool definitions, a different image. Put <b>static first</b> (tools, system, few-shot, documents), <b>dynamic last</b> (user question, retrieved chunks that vary).</p></div>
+
+    <h3>Embeddings endpoints</h3>
+    <ul>
+      <li>Batch inputs per request (OpenAI embeddings accept arrays of many inputs per call, subject to a per-request token cap); bound concurrency; retry on 429.</li>
+      <li>Pin model <b>and</b> dimensions (<code>dimensions=</code> for Matryoshka-style models such as <code>text-embedding-3-*</code>) and store them with the vectors; mixing models breaks similarity (topic 3).</li>
+      <li>Normalise text the same way at ingest and query time; cache embeddings by content hash; self-host (TEI, vLLM, Ollama) for high volume or data residency.</li>
+      <li>Expose <code>POST /v1/embeddings</code> in OpenAI shape so LangChain/LlamaIndex clients can point at it with <code>base_url</code>.</li>
+    </ul>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"I classify each AI use case by latency need: interactive goes through streaming endpoints with prompt caching on a stable prefix; anything over about thirty seconds becomes a 202 job on a durable queue with SSE or webhook progress; and anything nobody waits for goes to the provider Batch API at roughly half price. That one decision drives most of the cost and reliability profile."</p></div>
+  </section>
+
+  <section>
+    <h2>LangChain core (1.x)</h2>
+    <p>LangChain <b>1.0 GA was October 2025</b> (alongside LangGraph 1.0); 1.x is the current line with a stability commitment until 2.0. APIs below are 1.x; older tutorials (0.1/0.2/0.3) use <code>LLMChain</code>, <code>initialize_agent</code>, <code>AgentExecutor</code>, which are now legacy.</p>
+    <h3>Packages</h3>
+    <dl class="kv">
+      <dt><code>langchain-core</code></dt><dd>Base abstractions: Runnable protocol, messages, prompts, output parsers, tools, retrievers/vector store interfaces, callbacks. Light dependencies; other packages build on it.</dd>
+      <dt><code>langchain</code></dt><dd>In 1.x, slimmed down: <code>create_agent</code>, middleware, <code>init_chat_model</code>, <code>init_embeddings</code>, re-exports of core pieces. Built on LangGraph.</dd>
+      <dt><code>langchain-classic</code></dt><dd>Legacy chains (<code>RetrievalQA</code>, <code>LLMChain</code>, <code>ConversationalRetrievalChain</code>), old agents, indexing API, hub. For migration only.</dd>
+      <dt>Partner packages</dt><dd><code>langchain-openai</code>, <code>langchain-anthropic</code>, <code>langchain-aws</code> (<code>ChatBedrockConverse</code>), <code>langchain-google-genai</code> / <code>langchain-google-vertexai</code>, <code>langchain-ollama</code>, <code>langchain-postgres</code>, <code>langchain-qdrant</code>… versioned separately and maintained with the vendor.</dd>
+      <dt><code>langchain-community</code></dt><dd>Long tail of community integrations; looser quality bar. Prefer a partner package when one exists.</dd>
+      <dt><code>langgraph</code>, <code>langsmith</code></dt><dd>Orchestration runtime (topic 2) and tracing/evals platform SDK.</dd>
+    </dl>
+
+    <h3>Chat models and init_chat_model</h3>
+<pre><code class="language-python">from langchain.chat_models import init_chat_model
+from langchain_core.messages import SystemMessage, HumanMessage
+
+llm = init_chat_model("openai:gpt-4.1-mini", temperature=0, timeout=30, max_retries=2)
+claude = init_chat_model("anthropic:claude-sonnet-4-5", max_tokens=1024)
+
+msg = await llm.ainvoke([SystemMessage("Be terse."), HumanMessage("What is LCEL?")])
+print(msg.content, msg.usage_metadata)          # {'input_tokens':..,'output_tokens':..,'total_tokens':..}
+
+# runtime-switchable model: the provider/model is chosen per call via config
+switchable = init_chat_model(configurable_fields=("model", "model_provider", "temperature"))
+await switchable.ainvoke("hi", config={"configurable": {"model": "anthropic:claude-haiku-4-5"}})</code></pre>
+    <p>Every chat model implements the same interface: messages in, <code>AIMessage</code> out (with <code>tool_calls</code>, <code>usage_metadata</code>, <code>response_metadata</code>, and in 1.x standardised <code>content_blocks</code> for text/reasoning/citations across providers). <code>.bind_tools(tools)</code> attaches tools; <code>.bind(stop=[...])</code> fixes kwargs.</p>
+
+    <h3>Prompt templates</h3>
+<pre><code class="language-python">from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+
+prompt = ChatPromptTemplate.from_messages([
+    ("system", "You answer questions about {product}. Use only the context.\n\n{context}"),
+    MessagesPlaceholder("history"),             # prior turns injected as messages
+    ("human", "{question}"),
+])
+prompt.input_variables     # ['context', 'history', 'product', 'question']
+partial = prompt.partial(product="Acme Cloud")</code></pre>
+
+    <h3>LCEL and the Runnable interface</h3>
+    <p><b>LCEL</b> (LangChain Expression Language) composes Runnables with <code>|</code> into a <code>RunnableSequence</code>. Anything that is a Runnable gets the same methods for free, which is the real value: one definition gives you sync, async, streaming, batching, tracing and config propagation.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Method</th><th>What it does</th></tr></thead>
+      <tbody>
+        <tr><td><code>invoke / ainvoke(input, config)</code></td><td>Single input → single output</td></tr>
+        <tr><td><code>stream / astream</code></td><td>Yields output chunks; streams through every step that supports it (parsers like <code>StrOutputParser</code> and <code>JsonOutputParser</code> stream partial output)</td></tr>
+        <tr><td><code>batch / abatch(inputs, config={"max_concurrency": 5})</code></td><td>Parallel over a list (threads for sync, gather for async); <code>return_exceptions=True</code> to not fail the whole batch</td></tr>
+        <tr><td><code>astream_events(input, version="v2")</code></td><td>Event stream of every inner step: <code>on_chat_model_stream</code>, <code>on_tool_start/end</code>, <code>on_retriever_end</code>, <code>on_chain_end</code>…</td></tr>
+        <tr><td><code>with_config(run_name, tags, metadata, callbacks)</code></td><td>Attach tracing/config to a sub-chain</td></tr>
+        <tr><td><code>with_retry / with_fallbacks / configurable_fields / configurable_alternatives</code></td><td>Resilience and runtime configuration (below)</td></tr>
+        <tr><td><code>get_graph().draw_mermaid()</code>, <code>input_schema</code>, <code>output_schema</code></td><td>Introspection (schemas are Pydantic, handy for API docs)</td></tr>
+      </tbody>
+    </table></div>
+<pre><code class="language-python">from langchain_core.runnables import RunnableParallel, RunnablePassthrough, RunnableLambda
+from langchain_core.output_parsers import StrOutputParser
+
+def format_docs(docs) -&gt; str:
+    return "\n\n".join(f"[{i}] {d.page_content}" for i, d in enumerate(docs))
+
+rag_chain = (
+    RunnableParallel(                                   # runs branches concurrently
+        context=(lambda x: x["question"]) | retriever | RunnableLambda(format_docs),
+        question=lambda x: x["question"],
+        history=lambda x: x.get("history", []),
+        product=lambda x: "Acme Cloud",
+    )
+    | prompt
+    | llm
+    | StrOutputParser()
+)
+
+# keep the inputs and add a key (common for returning sources alongside the answer)
+with_sources = RunnablePassthrough.assign(docs=(lambda x: x["question"]) | retriever) \
+    | RunnablePassthrough.assign(answer=lambda x: answer_from(x["docs"], x["question"]))
+
+answer = await rag_chain.ainvoke({"question": "How do I rotate keys?"})
+async for token in rag_chain.astream({"question": "How do I rotate keys?"}):
+    print(token, end="")</code></pre>
+    <dl class="kv">
+      <dt><code>RunnableParallel</code></dt><dd>Dict of Runnables run on the same input, output is a dict. A plain dict in a chain is coerced to one.</dd>
+      <dt><code>RunnablePassthrough</code></dt><dd>Passes input through unchanged; <code>.assign(k=runnable)</code> adds keys to a dict input.</dd>
+      <dt><code>RunnableLambda</code></dt><dd>Wraps any function (sync or async) as a Runnable. Plain lambdas in a chain are coerced automatically. A function that is a generator becomes a streaming step.</dd>
+      <dt><code>RunnableBranch</code> / routing</dt><dd>Conditional routing; usually simpler as a <code>RunnableLambda</code> returning the chosen Runnable, or move to LangGraph once routing gets non-trivial.</dd>
+    </dl>
+
+    <h3>Resilience and runtime configuration</h3>
+<pre><code class="language-python">from langchain_core.runnables import ConfigurableField
+import openai
+
+primary = init_chat_model("openai:gpt-4.1", max_retries=0)       # let LangChain own retries here
+backup = init_chat_model("anthropic:claude-sonnet-4-5")
+
+robust = (primary
+          .with_retry(stop_after_attempt=3, wait_exponential_jitter=True,
+                      retry_if_exception_type=(openai.RateLimitError, openai.APITimeoutError))
+          .with_fallbacks([backup]))                              # after retries are exhausted
+
+tunable = init_chat_model("openai:gpt-4.1-mini").configurable_fields(
+    temperature=ConfigurableField(id="temperature"))
+chain = prompt | tunable | StrOutputParser()
+await chain.ainvoke(inputs, config={"configurable": {"temperature": 0.9},
+                                    "tags": ["tenant:acme"], "metadata": {"user_id": "u42"}})</code></pre>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Fallbacks with structured output or tools: bind tools / structured output on <b>each</b> model before <code>with_fallbacks</code>, not on the fallback wrapper. Also, by default fallbacks trigger on any exception; pass <code>exceptions_to_handle=(...)</code> so a bug (KeyError) does not silently fail over to another provider.</p></div>
+
+    <h3>Structured output and output parsers</h3>
+<pre><code class="language-python">from pydantic import BaseModel, Field
+from typing import Literal
+
+class Triage(BaseModel):
+    """Classify a support ticket."""
+    category: Literal["billing", "bug", "how-to", "other"]
+    urgency: int = Field(ge=1, le=5)
+    summary: str
+
+triager = llm.with_structured_output(Triage)          # method="json_schema" | "function_calling" | "json_mode"
+t: Triage = await triager.ainvoke("I was charged twice and the app crashes on login!")
+
+# include_raw=True returns {"raw": AIMessage, "parsed": Triage | None, "parsing_error": ...}
+safe = llm.with_structured_output(Triage, include_raw=True)</code></pre>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Approach</th><th>How</th><th>Use when</th></tr></thead>
+      <tbody>
+        <tr><td><code>with_structured_output</code></td><td>Uses provider-native JSON schema / tool calling under the hood; returns the Pydantic object</td><td>Default for any modern model</td></tr>
+        <tr><td><code>PydanticOutputParser</code> / <code>JsonOutputParser</code></td><td>Injects <code>get_format_instructions()</code> into the prompt, parses text</td><td>Models without tool/structured support (some local models); streaming partial JSON (<code>JsonOutputParser</code>)</td></tr>
+        <tr><td><code>StrOutputParser</code></td><td><code>AIMessage</code> → string</td><td>End of text chains, streaming tokens</td></tr>
+        <tr><td><code>OutputFixingParser</code> / retry parsers</td><td>Second LLM call to fix bad output (in <code>langchain-classic</code> in 1.x)</td><td>Legacy; prefer native structured output</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>Tools</h3>
+<pre><code class="language-python">from langchain_core.tools import tool
+
+@tool
+async def get_order(order_id: str) -&gt; dict:
+    """Look up an order by id (format ORD-123456). Returns status and amount."""
+    return await orders.get(order_id)
+
+@tool(parse_docstring=True)
+def convert(amount: float, currency: Literal["USD", "EUR", "GBP"]) -&gt; float:
+    """Convert an amount to INR.
+
+    Args:
+        amount: amount in the source currency.
+        currency: ISO currency code.
+    """
+    return amount * RATES[currency]
+
+get_order.name, get_order.args            # schema inferred from type hints + docstring
+llm_tools = llm.bind_tools([get_order, convert])
+ai = await llm_tools.ainvoke("Where is ORD-000123?")
+ai.tool_calls     # [{'name': 'get_order', 'args': {'order_id': 'ORD-000123'}, 'id': '...', 'type': 'tool_call'}]</code></pre>
+    <p>Name and docstring are the model-facing contract. Use <code>args_schema=</code> (Pydantic) for validation, <code>response_format="content_and_artifact"</code> to return a short string to the model plus a full artifact for your code, and <code>StructuredTool.from_function</code> for dynamic tools. MCP servers can be loaded as LangChain tools via <code>langchain-mcp-adapters</code>.</p>
+
+    <h3>Retrievers and vector store integrations</h3>
+<pre><code class="language-python">from langchain_openai import OpenAIEmbeddings
+from langchain_postgres import PGVector
+
+emb = OpenAIEmbeddings(model="text-embedding-3-small")
+store = PGVector(embeddings=emb, collection_name="kb", connection=PG_URL, use_jsonb=True)
+await store.aadd_documents(docs)                                   # Document(page_content, metadata)
+retriever = store.as_retriever(search_type="mmr",
+                               search_kwargs={"k": 5, "fetch_k": 25, "filter": {"tenant": "acme"}})
+docs = await retriever.ainvoke("rotate api keys")</code></pre>
+    <p>A <b>retriever</b> is just a Runnable: string in, <code>list[Document]</code> out, so it slots into LCEL and can be wrapped as a tool. Same interface for Chroma, Qdrant, Pinecone, Elasticsearch, Azure AI Search, Vertex AI Vector Search, etc. Ensemble/hybrid and rerank retrievers compose on top (retrieval design is topic 3).</p>
+
+    <h3>create_agent and middleware (LangChain 1.0)</h3>
+<pre><code class="language-python">from langchain.agents import create_agent
+from langchain.agents.middleware import (SummarizationMiddleware, HumanInTheLoopMiddleware,
+                                         ModelCallLimitMiddleware, PIIMiddleware)
+from langgraph.checkpoint.memory import InMemorySaver
+
+agent = create_agent(
+    model="openai:gpt-4.1",
+    tools=[get_order, convert, search_kb],
+    system_prompt="You are Acme's support agent. Never promise refunds over $500.",
+    response_format=Triage,                              # optional structured final answer
+    middleware=[
+        PIIMiddleware("email", strategy="redact"),
+        SummarizationMiddleware(model="openai:gpt-4.1-mini"),   # compress old turns near the limit
+        ModelCallLimitMiddleware(run_limit=8),
+        HumanInTheLoopMiddleware(interrupt_on={"issue_refund": True}),
+    ],
+    checkpointer=InMemorySaver(),                        # Postgres/Redis saver in prod
+)
+out = await agent.ainvoke({"messages": [{"role": "user", "content": "Refund ORD-000123"}]},
+                          config={"configurable": {"thread_id": "t-1"}})</code></pre>
+    <ul>
+      <li><code>create_agent</code> replaces <code>langgraph.prebuilt.create_react_agent</code> and the old <code>AgentExecutor</code>. It returns a compiled LangGraph graph, so checkpointers, <code>interrupt</code>, streaming modes and LangGraph deployment all apply.</li>
+      <li><b>Middleware</b> hooks the agent loop: <code>before_agent</code>, <code>before_model</code>, <code>after_model</code>, <code>after_agent</code>, and wrap-style <code>wrap_model_call</code> / <code>wrap_tool_call</code> (dynamic model selection, retries, tool filtering, caching). Decorator shortcuts: <code>@before_model</code>, <code>@wrap_model_call</code>, <code>@dynamic_prompt</code>. Exact built-in names have shifted across 1.x minors, so check the docs for your version.</li>
+      <li>Rule of thumb: <code>create_agent</code> + middleware for a standard tool loop; drop to a hand-built LangGraph <code>StateGraph</code> (topic 2) when the control flow itself is custom.</li>
+    </ul>
+
+    <h3>Callbacks, LangSmith and LangServe</h3>
+<pre><code class="language-python">from langchain_core.callbacks import AsyncCallbackHandler, UsageMetadataCallbackHandler
+
+class TenantMeter(AsyncCallbackHandler):
+    async def on_llm_end(self, response, *, run_id, tags=None, metadata=None, **kw):
+        await meter.record(metadata.get("tenant"), response.llm_output)
+    async def on_tool_start(self, serialized, input_str, **kw):
+        log.info("tool %s", serialized.get("name"))
+
+usage = UsageMetadataCallbackHandler()                     # token totals per model
+await chain.ainvoke(inputs, config={"callbacks": [TenantMeter(), usage],
+                                    "metadata": {"tenant": "acme"}})
+print(usage.usage_metadata)</code></pre>
+    <ul>
+      <li>Callbacks passed in <code>config</code> at invoke time <b>propagate to all children</b>; callbacks set in a constructor apply only to that object. Prefer request-time.</li>
+      <li><b>LangSmith</b>: set <code>LANGSMITH_TRACING=true</code>, <code>LANGSMITH_API_KEY</code>, <code>LANGSMITH_PROJECT</code>; every Runnable/graph is traced automatically, and <code>@traceable</code> traces plain functions. Tags/metadata from config become filterable trace attributes. Self-hosted / OTel export options exist; Langfuse is the common open-source alternative (topic 6).</li>
+      <li><b>LangServe</b> (<code>add_routes(app, chain)</code>) is in maintenance mode / not recommended for new projects. Use <b>LangGraph Platform</b> (now branded under LangSmith Deployment; Agent Server with threads, runs, cron, streaming API) or your own FastAPI endpoints.</li>
+    </ul>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"In LangChain 1.x I use langchain-core's Runnable interface as the composition layer: one chain definition gives me async, streaming, batching and tracing. I use with_structured_output instead of output parsers, with_retry and with_fallbacks for resilience, create_agent with middleware for standard tool loops, and LangGraph directly when control flow is custom. I serve it from my own FastAPI app, not LangServe."</p></div>
+  </section>
+
+  <section>
+    <h2>LlamaIndex core</h2>
+    <p>LlamaIndex is data-framework-first: ingestion, indexing and retrieval over your documents, with agents/Workflows on top (Workflows are covered in topic 2). Packages: <code>llama-index-core</code> + integration packages (<code>llama-index-llms-openai</code>, <code>llama-index-vector-stores-qdrant</code>…); LlamaParse / LlamaCloud are the managed parsing and indexing services.</p>
+    <div class="flow">Reader (SimpleDirectoryReader, LlamaHub connectors) ─► Documents
+  ─► NodeParser / IngestionPipeline (SentenceSplitter, metadata extractors, embeddings, cache, dedupe) ─► Nodes
+  ─► Index (VectorStoreIndex, SummaryIndex, PropertyGraphIndex) on a StorageContext / vector store
+  ─► Retriever ─► (postprocessors: rerank, similarity cutoff) ─► Response synthesizer
+  ─► QueryEngine (one-shot Q&amp;A)  |  ChatEngine (multi-turn, condense_plus_context)  |  agent tools</div>
+<pre><code class="language-python">from llama_index.core import Settings, SimpleDirectoryReader, VectorStoreIndex
+from llama_index.llms.openai import OpenAI
+from llama_index.embeddings.openai import OpenAIEmbedding
+
+Settings.llm = OpenAI(model="gpt-4.1-mini", temperature=0)        # global defaults
+Settings.embed_model = OpenAIEmbedding(model="text-embedding-3-small")
+Settings.chunk_size = 512
+
+docs = SimpleDirectoryReader("./policies").load_data()
+index = VectorStoreIndex.from_documents(docs)                    # in-memory; pass a vector store in prod
+qe = index.as_query_engine(similarity_top_k=5)
+resp = await qe.aquery("What is the data retention period?")
+print(resp.response, [n.metadata.get("file_name") for n in resp.source_nodes])
+
+chat = index.as_chat_engine(chat_mode="condense_plus_context")</code></pre>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Pick LlamaIndex when</th><th>Pick LangChain when</th></tr></thead>
+      <tbody>
+        <tr><td>The hard part is the data: many sources/formats, parsing (LlamaParse), hierarchical/auto-merging retrieval, sub-question and router query engines, citations from source nodes</td><td>The hard part is the application: chains with many integrations, tool-using agents, middleware, LangGraph control flow, LangSmith tracing/evals</td></tr>
+        <tr><td>Fast path to a good document Q&amp;A / chat over a corpus</td><td>Broadest model and tool integration catalogue; standard Runnable interface</td></tr>
+      </tbody>
+    </table></div>
+    <div class="callout tip"><span class="label">Tip</span><p>They combine fine: LlamaIndex for ingestion and retrieval, exposed as a retriever or tool to a LangGraph agent. Say so instead of treating it as a religious choice. <code>Settings</code> is global: in a multi-tenant API pass <code>llm=</code> / <code>embed_model=</code> explicitly per engine rather than mutating globals per request.</p></div>
+  </section>
+
+  <section>
+    <h2>Framework choice for an API product</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Option</th><th>Best for</th><th>Cost of choosing it</th></tr></thead>
+      <tbody>
+        <tr><td><b>Raw provider SDK</b> (+ Pydantic/Instructor)</td><td>One or two providers, simple calls, extraction, maximum control and access to new provider features on day one</td><td>You write adapters, retries, tool loop, streaming normalisation, tracing yourself</td></tr>
+        <tr><td><b>LiteLLM</b> / gateway</td><td>Multi-provider routing, budgets, keys, fallbacks, without an app framework</td><td>Extra hop (proxy) or a translation layer to trust; feature mapping gaps</td></tr>
+        <tr><td><b>LangChain</b> (core + partner packages)</td><td>Many integrations, composable chains, standard tool/structured output interface, LangSmith</td><td>Abstraction layers, version churn history, debugging through wrappers</td></tr>
+        <tr><td><b>LlamaIndex</b></td><td>Document-heavy RAG, ingestion pipelines, query engines</td><td>Global settings, API churn, less general app plumbing</td></tr>
+        <tr><td><b>LangGraph</b></td><td>Stateful agents: loops, branching, HITL, durable threads, streaming of intermediate steps</td><td>More code and concepts (state, reducers, checkpointers)</td></tr>
+        <tr><td><b>CrewAI</b></td><td>Role-based multi-agent pipelines quickly (Flows for production control)</td><td>Opaque prompting, harder per-step control in an API with SLAs</td></tr>
+        <tr><td><b>AutoGen / MS Agent Framework</b></td><td>Conversational multi-agent, code execution, Azure/.NET shops</td><td>Version transitions (0.2 → 0.4 → Agent Framework)</td></tr>
+      </tbody>
+    </table></div>
+    <h3>Answering "LangChain is bloated / too many abstractions"</h3>
+    <ul>
+      <li><b>Acknowledge</b>: early versions (0.0.x) had deep class hierarchies, hidden prompts and frequent breaking changes; debugging through them was painful.</li>
+      <li><b>What changed</b>: split into a small <code>langchain-core</code>, vendor-maintained partner packages, legacy moved to <code>langchain-classic</code>, 1.0 stability commitment, explicit control in LangGraph.</li>
+      <li><b>How I use it</b>: only the thin parts that earn their keep (model interface, tools, structured output, Runnables for streaming/tracing, LangGraph for state). Prompts stay in my repo/registry, not in hidden library defaults. Business logic lives in plain Python behind my own interfaces, so I can drop to the raw SDK per route.</li>
+      <li><b>Decision rule</b>: raw SDK for a single-provider, single-call feature; framework when you need multi-provider, tool loops, streaming of intermediate steps, persistence and tracing, because you would otherwise rebuild them.</li>
+    </ul>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"The criticism was fair for the early versions. Today I use LangChain narrowly: the model and tool interfaces, structured output and LangGraph for stateful agents, while prompts and business logic stay in plain Python behind my own adapter. If a route is one provider and one call, I use the raw SDK. The framework has to earn its place per use case."</p></div>
+  </section>
+
+  <section>
+    <h2>Serving LangChain / LangGraph behind FastAPI with streaming</h2>
+    <ul>
+      <li>Build the graph/chain <b>once</b> at startup (lifespan) with a production checkpointer (<code>AsyncPostgresSaver</code> / Redis); compiled graphs are safe to share across requests. Per-request state goes in <code>config</code>, never in globals.</li>
+      <li><b>Per-request config</b>: <code>configurable.thread_id</code> (conversation; scope it by user/tenant so users cannot read others' threads), <code>metadata</code> and <code>tags</code> (user, tenant, request id → traces and cost attribution), <code>callbacks</code>, <code>recursion_limit</code>, configurable model fields. LangGraph 1.x also supports a typed runtime <code>context=</code> (via <code>context_schema</code>) for things like user id and DB handles.</li>
+      <li><b>Stream modes</b> (<code>graph.astream(..., stream_mode=...)</code>): <code>"messages"</code> = LLM token chunks + metadata (node name), <code>"updates"</code> = per-node state deltas, <code>"values"</code> = full state after each step, <code>"custom"</code> = your own progress events via <code>get_stream_writer()</code>, <code>"debug"</code>. Pass a list to get <code>(mode, chunk)</code> tuples.</li>
+      <li>For plain LCEL chains, <code>astream_events(version="v2")</code> gives token events plus tool/retriever events from inside the chain.</li>
+    </ul>
+<pre><code class="language-python">import json
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, Depends, Request
+from fastapi.responses import StreamingResponse
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    async with AsyncPostgresSaver.from_conn_string(PG_URL) as saver:
+        await saver.setup()
+        app.state.agent = build_agent(checkpointer=saver)      # compiled once
+        yield
+
+app = FastAPI(lifespan=lifespan)
+
+def sse(event: str, data: dict) -&gt; str:
+    return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+@app.post("/v1/threads/{thread_id}/runs/stream")
+async def run_stream(thread_id: str, body: ChatIn, request: Request, user=Depends(current_user)):
+    agent = request.app.state.agent
+    config = {"configurable": {"thread_id": f"{user.tenant}:{user.id}:{thread_id}"},
+              "metadata": {"user_id": user.id, "tenant": user.tenant},
+              "tags": ["api:v1"], "recursion_limit": 25}
+
+    async def gen():
+        try:
+            async for mode, chunk in agent.astream(
+                    {"messages": [{"role": "user", "content": body.message}]},
+                    config=config, stream_mode=["messages", "updates"]):
+                if await request.is_disconnected():
+                    break                                       # stop paying for tokens
+                if mode == "messages":
+                    msg, meta = chunk
+                    if msg.content and meta.get("langgraph_node") == "model":
+                        yield sse("token", {"text": msg.text})
+                elif mode == "updates":
+                    for node in chunk:
+                        yield sse("step", {"node": node})
+            yield sse("done", {})
+        except Exception as e:
+            yield sse("error", {"message": "run failed"})      # log e with request id
+    return StreamingResponse(gen(), media_type="text/event-stream")</code></pre>
+<pre><code class="language-python"># LCEL chain variant: astream_events surfaces inner steps
+async for ev in rag_chain.astream_events({"question": q}, config=config, version="v2"):
+    if ev["event"] == "on_chat_model_stream":
+        yield sse("token", {"text": ev["data"]["chunk"].content})
+    elif ev["event"] == "on_retriever_end":
+        yield sse("sources", {"ids": [d.metadata["id"] for d in ev["data"]["output"]]})</code></pre>
+    <div class="callout warn"><span class="label">Gotcha</span><p><code>"messages"</code> mode streams tokens from <b>every</b> LLM call in the graph, including internal ones (router, summariser, structured-output calls). Filter by <code>metadata["langgraph_node"]</code> or by tags on the model, or users will see JSON from your classifier. Also, Python 3.10 and older need <code>config</code> passed explicitly into async nodes for streaming and callbacks to propagate (contextvars support for async tasks arrived in 3.11).</p></div>
+    <div class="callout tip"><span class="label">Tip</span><p>A HITL interrupt surfaces in the stream as an <code>__interrupt__</code> update. Send it to the client as an "approval_required" event, end the response, and resume with a separate POST that calls <code>agent.astream(Command(resume=decision), config)</code> on the same <code>thread_id</code>.</p></div>
+  </section>
+
+  <section>
+    <h2>Interview Q&amp;A</h2>
+
+    <details class="qa"><summary>Design a FastAPI service that exposes Gen AI capabilities from several model providers. <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>Three layers: routers handle HTTP (auth, tenant rate limits, Pydantic contracts, SSE vs JSON), services hold the use case (versioned prompts, retrieval, tool loop, validation), and a provider adapter or gateway normalises vendors behind one protocol. Clients are created once in <code>lifespan</code> with explicit timeouts. Model selection is config: logical names map to provider/model/params, enabling routing (task, tenant region, cascade) and fallbacks. Cross-cutting: OTel/LangSmith tracing with tenant and prompt version attributes, token metering, idempotency keys, and a queue for long jobs. Each route has an offline eval set so a model swap is a measured change.</p></div>
+    </details>
+
+    <details class="qa"><summary>LiteLLM, your own adapter, or LangChain chat models for multi-provider support? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>Own thin adapter: best when you have 2–3 providers and need provider-specific features (Anthropic cache breakpoints, OpenAI Responses tools); you own the mapping. LiteLLM SDK: fastest path to many providers with OpenAI-shaped responses and cost calculation. LiteLLM <b>proxy</b>: when you need central governance (virtual keys, budgets per team, TPM limits, logging) across many services and languages. LangChain chat models: when you already use LangChain/LangGraph, since <code>init_chat_model</code> gives a uniform interface for tools and structured output. These combine: LangChain can point its OpenAI client at the LiteLLM proxy. Whatever the choice, keep an escape hatch to call the raw SDK for one route.</p></div>
+    </details>
+
+    <details class="qa"><summary>How do you integrate a self-hosted model served by vLLM alongside OpenAI? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>Run <code>vllm serve &lt;model&gt;</code>, which exposes an OpenAI-compatible server (<code>/v1/chat/completions</code>, <code>/v1/completions</code>, <code>/v1/embeddings</code>). In the app, create a second <code>AsyncOpenAI(base_url="http://vllm:8000/v1", api_key=...)</code> and register it under a logical model name. Verify the gaps: tool calling requires a tool-call parser flag, structured output uses vLLM's guided decoding (<code>response_format</code> / <code>extra_body</code>), the chat template must match the model, and context length is whatever you configured. Put it behind the same timeouts, metrics and evals as the hosted model. Ollama (<code>:11434/v1</code>) is the dev-laptop equivalent; TGI and SGLang also offer OpenAI-compatible endpoints.</p></div>
+    </details>
+
+    <details class="qa"><summary>Your Flask app's LLM endpoints time out under load and requests queue up. What do you do? <span class="tag senior">Scenario</span></summary>
+      <div class="answer"><ul>
+        <li>Diagnose: with sync workers each 10–20 s LLM call blocks a process, so 8 workers = 8 concurrent calls. Check Gunicorn worker type, <code>--timeout</code>, and upstream 429s.</li>
+        <li>Quick fix: switch to <code>gthread</code> (<code>-w 4 --threads 16</code>) or gevent (monkey-patch first), raise the worker timeout for streaming routes, set explicit SDK timeouts so stuck calls are released.</li>
+        <li>Structural: move long tasks to a queue (Celery/RQ) and return 202; stream instead of waiting for the full answer; add prompt/response caching.</li>
+        <li>Longer term: serve the AI routes from FastAPI (or Quart) behind the same ingress and migrate route by route.</li>
+      </ul></div>
+    </details>
+
+    <details class="qa"><summary>Do Flask async views make Flask as concurrent as FastAPI? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>No. Flask runs each async view in a worker thread with a fresh event loop for that request, so the worker is still occupied for the whole request. You gain concurrency <i>inside</i> a request (gather three model calls), not across requests. Shared async clients are awkward because each request has a different loop. For real async I/O concurrency you need an ASGI framework: FastAPI, Starlette or Quart.</p></div>
+    </details>
+
+    <details class="qa"><summary>Write the core of an endpoint that lets the model call tools. What safeguards do you add? <span class="tag">Coding</span></summary>
+      <div class="answer"><p>Loop: call the model with tool schemas; if the response has tool calls, append the assistant message, execute every call (in parallel with <code>asyncio.gather</code>), append one tool result per call id, and call again; stop when there are no tool calls. Safeguards: hard step budget and token/cost budget; per-tool timeouts; allow-list of tools and JSON-schema/Pydantic validation of arguments (strict mode); errors returned as tool results rather than raised; truncate large tool outputs; user-scoped permissions inside tools; approval gate plus idempotency keys for side effects; trace each step. Return 422 or a partial answer when the budget is exhausted. (See the code in "Patterns for complex problems".)</p></div>
+    </details>
+
+    <details class="qa"><summary>Analysing a 200-page contract takes about 3 minutes. How do you design the API? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>Upload via pre-signed URL to object storage, then <code>POST /v1/analyses</code> returns <b>202</b> with a job id and <code>Location</code>. A worker (Celery/Arq, or Temporal if multi-step with approvals) parses the PDF, splits by section, runs extraction per section in parallel with a semaphore, merges and validates, and stores the result. Progress goes to Redis pub/sub and is exposed as SSE on <code>/v1/analyses/{id}/events</code>; clients can also poll with <code>Retry-After</code> or register an HMAC-signed webhook. Workers are idempotent (job id as key) with retries and a dead-letter queue. If the customer does not need it within minutes, route it to the provider Batch API at about half the cost.</p></div>
+    </details>
+
+    <details class="qa"><summary>How do you get the most out of prompt caching, and how do you prove it works? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>Order the prompt static → dynamic: tools, system prompt, few-shot examples, large reference documents, then conversation history, then the new question. Remove volatile values (timestamps, request ids, user names) from the prefix. OpenAI caches automatically above 1,024 tokens (a stable <code>prompt_cache_key</code> can improve hit rates); Anthropic needs <code>cache_control</code> breakpoints, with a 5-minute TTL by default or 1 hour for slower traffic, and cache writes cost more than normal input, so cache only prefixes that are reused. Prove it with usage fields (<code>cached_tokens</code>, <code>cache_read_input_tokens</code>) emitted as metrics: cache hit ratio, input cost per request, and TTFT before/after.</p></div>
+    </details>
+
+    <details class="qa"><summary>When do you use a provider Batch API instead of real-time calls? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>When nobody is waiting: eval runs, backfills, nightly enrichment/classification, summarising archives, re-embedding. OpenAI Batch and Anthropic Message Batches are about 50% cheaper, have separate (higher) rate-limit pools, and complete within 24 hours (often much sooner). Design: write a JSONL of requests with <code>custom_id</code>s, submit, poll or schedule a checker, then join results back by <code>custom_id</code> and re-submit failures. Bedrock and Vertex AI have equivalent batch jobs reading from S3/GCS/BigQuery.</p></div>
+    </details>
+
+    <details class="qa"><summary>What is LCEL and why does the Runnable interface matter? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>LCEL is LangChain's declarative composition: Runnables chained with <code>|</code> into a sequence, dicts become <code>RunnableParallel</code>, functions become <code>RunnableLambda</code>. Every Runnable exposes the same methods: <code>invoke/ainvoke</code>, <code>stream/astream</code>, <code>batch/abatch</code> with <code>max_concurrency</code>, <code>astream_events</code>, plus <code>with_retry</code>, <code>with_fallbacks</code>, <code>with_config</code>, configurable fields. So a chain defined once can be served sync or async, streamed token by token, batched for offline jobs, and traced, with config (callbacks, tags, metadata) propagating to every step. For branching, loops and state, use LangGraph instead of stretching LCEL.</p></div>
+    </details>
+
+    <details class="qa"><summary><code>with_structured_output</code> vs <code>PydanticOutputParser</code>: which and why? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p><code>with_structured_output(Model)</code> uses the provider's native mechanism (JSON-schema structured output or a forced tool call), so the output is schema-valid by construction and you get a Pydantic object back; choose <code>method</code> per provider, and <code>include_raw=True</code> to handle parsing failures without exceptions. <code>PydanticOutputParser</code> only adds format instructions to the prompt and parses text afterwards, so it fails more often; use it for models without tool/structured support or when you need streaming of partial JSON (<code>JsonOutputParser</code>). Either way, still validate business rules after parsing.</p></div>
+    </details>
+
+    <details class="qa"><summary>SDK retries, <code>with_retry</code>, <code>with_fallbacks</code>: how do you layer them? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>One owner per concern. Transient errors (429, 5xx, connection) are retried by exactly one layer, either the SDK (<code>max_retries</code>) or <code>with_retry</code> (then set SDK <code>max_retries=0</code>), with exponential backoff and jitter. <code>with_fallbacks</code> sits outside, switching to another deployment/provider after retries are exhausted, restricted with <code>exceptions_to_handle</code> to provider errors so code bugs don't trigger failover. Bind tools/structured output on each model before adding fallbacks. A circuit breaker or gateway-level health check avoids paying the retry cost on every request during an outage. Never stack retries at every layer; it multiplies load exactly when the provider is struggling.</p></div>
+    </details>
+
+    <details class="qa"><summary>What changed in LangChain 1.0, and how would you migrate a 0.x codebase? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><ul>
+        <li><code>langchain</code> was slimmed to agents (<code>create_agent</code>), middleware and model init; legacy chains, old agents, retrievers like <code>MultiQueryRetriever</code> and hub moved to <code>langchain-classic</code>.</li>
+        <li><code>create_agent</code> replaces <code>AgentExecutor</code>/<code>initialize_agent</code> and LangGraph's <code>create_react_agent</code>; it runs on LangGraph, with middleware for summarisation, HITL, PII, call limits, dynamic model/prompt.</li>
+        <li>Standard <code>content_blocks</code> on messages; Python 3.10+ required.</li>
+        <li>Migration: pin versions, install <code>langchain-classic</code> to keep old imports working, replace <code>LLMChain</code> with <code>prompt | llm | parser</code>, replace agents with <code>create_agent</code>, switch parsers to <code>with_structured_output</code>, and run the eval suite at each step.</li>
+      </ul></div>
+    </details>
+
+    <details class="qa"><summary>A senior engineer says "LangChain is a bloated abstraction; let's just use the SDK." How do you respond? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>Agree with the history: early LangChain hid prompts and broke often. Then make it a per-use-case decision. For a single-provider, single-call feature the raw SDK plus Pydantic is simpler and I'd use it. Where we need multi-provider models, tool loops, streaming of intermediate steps, persistence, HITL and tracing, a framework (LangChain core + LangGraph) saves us building and maintaining all of that. I contain the risk: prompts live in our registry, business logic sits behind our own interfaces, versions are pinned, and any route can drop to the raw SDK. Then I'd suggest a short spike comparing both on one real feature, measured by code size, latency overhead and debuggability.</p></div>
+    </details>
+
+    <details class="qa"><summary>LangChain or LlamaIndex for an enterprise document-Q&amp;A product? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>If most of the effort is ingestion and retrieval quality over messy documents (many formats, tables, hierarchical sections, citations), LlamaIndex is the faster path: readers, ingestion pipelines with caching, node parsers, auto-merging and sub-question retrieval, source nodes for citations. If the product is mostly an agent that uses retrieval as one tool among many, with approvals and multi-step workflows, LangChain + LangGraph fits better. A common production answer is both: LlamaIndex (or custom code) for the indexing pipeline, exposed as a retriever/tool inside a LangGraph agent, all served from FastAPI. Decide by running the same golden set through both prototypes.</p></div>
+    </details>
+
+    <details class="qa"><summary>Stream a LangGraph agent to a web client through FastAPI with per-user conversation memory. <span class="tag">Coding</span></summary>
+      <div class="answer"><p>Compile the graph once in <code>lifespan</code> with <code>AsyncPostgresSaver</code>. The endpoint builds a per-request <code>config</code>: <code>thread_id</code> namespaced by tenant and user (and authorised), metadata/tags for tracing, <code>recursion_limit</code>. It returns a <code>StreamingResponse</code> over <code>agent.astream(input, config, stream_mode=["messages", "updates"])</code>, emitting SSE <code>token</code> events from the answering node only, <code>step</code> events for node updates, and a final <code>done</code>/<code>error</code>. It checks <code>request.is_disconnected()</code> to stop generation. Interrupts become an <code>approval_required</code> event and are resumed with <code>Command(resume=...)</code> on the same thread.</p></div>
+    </details>
+
+    <details class="qa"><summary>LangServe is deprecated. How do you deploy LangChain/LangGraph apps now? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>Two options. (1) Your own FastAPI service: full control over auth, contracts, SSE format, rate limiting and deployment on your platform (K8s, Cloud Run, ECS); you wire checkpointer, streaming and tracing yourself. (2) LangGraph Platform / LangSmith Deployment (cloud, hybrid or self-hosted): an Agent Server with threads, runs, background runs, cron, a streaming API, task queue and persistence built in, plus Studio for debugging. I choose (1) when the agent is one feature of a larger API with existing infra, (2) when the product is the agent and the team wants managed durability quickly.</p></div>
+    </details>
+
+    <details class="qa"><summary>How do you pass per-request settings (tenant, user, model choice) through a LangChain chain? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>Through <code>RunnableConfig</code> at invoke time, never via globals. <code>metadata</code> and <code>tags</code> (tenant, user id, request id) flow to every child step, to callbacks and to LangSmith traces. <code>configurable</code> carries runtime switches: <code>thread_id</code> for LangGraph memory, values for <code>configurable_fields</code> (temperature, model) or <code>configurable_alternatives</code> (pick a model/prompt variant by key). <code>callbacks</code> added in config propagate to all children, which is how you meter tokens per tenant. In LangGraph 1.x, typed runtime <code>context</code> carries things like user id and DB connections to nodes and tools.</p></div>
+    </details>
+
+    <details class="qa"><summary>Build an endpoint that takes an image plus a question. What do you watch for? <span class="tag">Coding</span></summary>
+      <div class="answer"><p>Accept <code>UploadFile</code> (python-multipart) or a URL; validate type by magic bytes and size; downscale to the model's useful resolution (saves tokens and latency); strip EXIF/PII if needed. Send a content list: text part + image part (base64 data URL or provider Files API id for reuse). Watch token cost per image, provider limits on image count/size, and that a fallback model must also support vision. Treat text inside images as untrusted input (indirect prompt injection, topic 6). Return structured output if the downstream needs fields, and log the image hash, not the image.</p></div>
+    </details>
+
+    <details class="qa"><summary>At peak traffic you get sustained 429s from the provider. What do you do? <span class="tag senior">Scenario</span></summary>
+      <div class="answer"><ul>
+        <li>Immediately: respect <code>Retry-After</code>, backoff with jitter, cap concurrency with a semaphore/token bucket per deployment so you stop hammering; shed or queue low-priority traffic.</li>
+        <li>Capacity: spread across deployments/regions (Azure multiple deployments, Bedrock cross-region inference profiles, Vertex global endpoint), raise quotas, buy reserved capacity (Azure PTU, Bedrock provisioned throughput) for the baseline.</li>
+        <li>Demand: prompt caching, response caching, smaller models for easy requests, shorter prompts/outputs (<code>max_tokens</code>), move offline work to Batch APIs.</li>
+        <li>Governance: gateway TPM budgets per tenant so one tenant cannot starve the rest; alert on 429 rate.</li>
+      </ul></div>
+    </details>
+
+    <details class="qa"><summary>How do you test and debug a LangChain chain in production? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>Unit tests use fake models (<code>GenericFakeChatModel</code> / <code>FakeListChatModel</code> in langchain-core) to test wiring, parsing and tool routing deterministically. Integration tests hit real models on a small golden set with evals (LangSmith datasets/evaluators, DeepEval, RAGAS; topic 6) in CI. In production, LangSmith (or Langfuse via callbacks/OTel) traces every step with inputs, outputs, latency and tokens; tags and metadata from config let you filter by tenant, prompt version and route. <code>astream_events</code> or <code>stream_mode="debug"</code> helps locally. Custom <code>AsyncCallbackHandler</code>s emit metrics (tokens, tool errors) to your observability stack.</p></div>
+    </details>
+
+  </section>
+
+  <section>
+    <h2>Last-minute cheat sheet</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Topic</th><th>Remember</th></tr></thead>
+      <tbody>
+        <tr><td>Layering</td><td>router → service → provider adapter / gateway; logical model names in config</td></tr>
+        <tr><td>Clients</td><td>Create once in <code>lifespan</code>; explicit timeouts (SDK default 10 min); OpenAI/Anthropic SDK <code>max_retries=2</code> by default</td></tr>
+        <tr><td>Retry</td><td>408/409/429/5xx + connection; not 400/401/403/422; backoff + jitter; honour <code>Retry-After</code>; one retry layer per concern</td></tr>
+        <tr><td>Anthropic</td><td><code>max_tokens</code> required, top-level <code>system</code>, content blocks, <code>stop_reason</code>, <code>tool_use</code>/<code>tool_result</code></td></tr>
+        <tr><td>Azure OpenAI</td><td><code>model</code> = deployment name; Entra ID token provider; v1 API with <code>base_url .../openai/v1/</code>; PTU for reserved capacity</td></tr>
+        <tr><td>Bedrock</td><td><code>converse</code> / <code>converse_stream</code> = one schema for all models; boto3 sync → <code>to_thread</code>/aioboto3; inference profiles; IAM</td></tr>
+        <tr><td>Google</td><td><code>google-genai</code>: <code>genai.Client(vertexai=True, project, location)</code>; <code>client.aio</code> for async</td></tr>
+        <tr><td>Self-hosted</td><td>vLLM <code>:8000/v1</code>, Ollama <code>:11434/v1</code>, TGI/SGLang OpenAI-compatible; check tool parser + chat template</td></tr>
+        <tr><td>LiteLLM</td><td><code>provider/model</code> strings; <code>Router(model_list, fallbacks, num_retries)</code>; proxy = virtual keys, budgets, TPM limits</td></tr>
+        <tr><td>Flask</td><td>WSGI, 1 request = 1 worker thread; <code>flask[async]</code> = loop per request; <code>stream_with_context</code>; gthread/gevent; Gunicorn timeout 30 s default; Quart for ASGI</td></tr>
+        <tr><td>Long jobs</td><td>&gt;~30 s → 202 + <code>Location</code>; Celery / RQ / Arq / Temporal; poll, SSE, or signed webhook; idempotent workers + DLQ</td></tr>
+        <tr><td>Batch APIs</td><td>~50% off, ≤24 h, JSONL + <code>custom_id</code>; OpenAI Batch, Anthropic Message Batches, Bedrock batch, Vertex batch prediction</td></tr>
+        <tr><td>Prompt caching</td><td>OpenAI auto ≥1,024 tokens; Anthropic <code>cache_control</code>, ≤4 breakpoints, 5 min / 1 h TTL, write 1.25×/2×, read ~0.1×; static first</td></tr>
+        <tr><td>LangChain packages</td><td><code>langchain-core</code>, <code>langchain</code> (1.0 Oct 2025), <code>langchain-classic</code>, partner packages, <code>langchain-community</code></td></tr>
+        <tr><td>Runnable</td><td><code>invoke/ainvoke/stream/astream/batch/abatch/astream_events(version="v2")</code>; <code>|</code>, <code>RunnableParallel</code>, <code>RunnablePassthrough.assign</code>, <code>RunnableLambda</code></td></tr>
+        <tr><td>Hardening</td><td><code>with_retry(stop_after_attempt=3)</code>, <code>with_fallbacks([...], exceptions_to_handle=...)</code>, <code>configurable_fields</code>, <code>configurable_alternatives</code></td></tr>
+        <tr><td>Structured</td><td><code>with_structured_output(Model, method=..., include_raw=True)</code> over parsers</td></tr>
+        <tr><td>Agents</td><td><code>create_agent(model, tools, system_prompt, middleware, response_format, checkpointer)</code>; hooks <code>before_model</code>/<code>after_model</code>/<code>wrap_model_call</code>/<code>wrap_tool_call</code></td></tr>
+        <tr><td>Config</td><td><code>{"configurable": {"thread_id"}, "metadata", "tags", "callbacks", "recursion_limit", "max_concurrency"}</code></td></tr>
+        <tr><td>Stream modes</td><td><code>messages</code> (tokens + node meta), <code>updates</code>, <code>values</code>, <code>custom</code>, <code>debug</code>; list → <code>(mode, chunk)</code></td></tr>
+        <tr><td>LangSmith</td><td><code>LANGSMITH_TRACING=true</code>, <code>LANGSMITH_API_KEY</code>, <code>LANGSMITH_PROJECT</code>; <code>@traceable</code></td></tr>
+        <tr><td>LangServe</td><td>Legacy → own FastAPI, or LangGraph Platform / LangSmith Deployment</td></tr>
+        <tr><td>LlamaIndex</td><td>Documents → Nodes → Index → QueryEngine / ChatEngine; <code>Settings.llm</code>, <code>Settings.embed_model</code>, <code>Settings.chunk_size</code></td></tr>
+      </tbody>
+    </table></div>
+  </section>
+</main>
+</div>
+<script src="assets/glossary.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>
