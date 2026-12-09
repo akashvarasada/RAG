@@ -1,0 +1,735 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>7. Full-Stack Integration &amp; Leadership — Quick Revision</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-title="7. Full-Stack Integration &amp; Leadership">
+<div class="layout">
+<aside class="sidebar"></aside>
+<main>
+  <h1>Full-Stack Integration &amp; Team Leadership</h1>
+  <p class="subtitle">Contract-first APIs between Python AI backends and React/Next.js/Angular/Vue, mock LLM layers, streaming contracts, prompt governance, AI code review, cost/latency budgets, and leading cross-functional teams.</p>
+
+  <div class="tldr">
+    <h3>TL;DR — 60-second recap</h3>
+    <ul>
+      <li><b>Contract-first</b>: agree the OpenAPI spec in a PR <i>before</i> code; generate TS clients (openapi-typescript + openapi-fetch, orval, Hey API, openapi-generator) and mock it (Prism, MSW) so frontend and backend work in parallel.</li>
+      <li><b>FastAPI spec</b>: code-first is fast and never drifts from the implementation, but the contract arrives late. Common middle path: design the spec first, then lint it in CI and diff it against <code>app.openapi()</code>.</li>
+      <li><b>Streaming endpoints</b> go in the contract too: <code>text/event-stream</code> with a named event schema (<code>token</code>, <code>citation</code>, <code>tool_call</code>, <code>error</code>, <code>done</code>). OpenAPI 3.2 adds <code>itemSchema</code> for this; on 3.0/3.1 you use a description plus a <code>oneOf</code> event schema.</li>
+      <li><b>Breaking changes</b>: catch them with <code>oasdiff</code> in CI. Make changes additive only, prefer <code>/v1</code> → <code>/v2</code> URL versioning, and announce deprecations with the <code>Deprecation</code>/<code>Sunset</code> headers.</li>
+      <li><b>Mock LLM layer</b>: put an <code>LLMProvider</code> interface in front of the model, with a fake implementation that gives deterministic canned or recorded replies, simulated TTFT and per-token delay, and scenario-driven errors (429, timeout, malformed JSON, mid-stream drop).</li>
+      <li><b>SSE in the browser</b>: <code>EventSource</code> only does GET, can't send custom headers, and is capped at 6 connections per origin on HTTP/1.1. For POST + auth, use <code>fetch</code> + <code>ReadableStream</code> (or <code>@microsoft/fetch-event-source</code>). Abort with <code>AbortController</code>.</li>
+      <li><b>Prompts live outside code</b>, in a registry (Langfuse, LangSmith, MLflow ≥3). Versions are immutable and labels/aliases (<code>production</code>, <code>staging</code>) point at them. Rollback = move the label. Every trace records the prompt name and version.</li>
+      <li><b>AI code-review checklist</b>: timeouts, bounded retries with jitter, token/iteration caps, schema-validated output, fallbacks, eval coverage for prompt changes, PII redaction, cost per request, idempotency for tool side effects.</li>
+      <li><b>Cost</b> = (input tokens × input price) + (output tokens × output price), per call, times calls per request. The levers are model routing, prompt caching, a smaller retrieved context, a semantic cache, and capping output.</li>
+      <li><b>Latency budget</b>: pick a p95 TTFT target (e.g. 1.5 s) and give each stage a slice (auth, rewrite, embed, search, rerank, LLM TTFT). Measure every span.</li>
+      <li><b>Leadership</b>: a shared vocabulary and a golden eval set make "better" measurable. Pair data science with backend, write RFCs/ADRs for decisions, hold blameless postmortems, and enforce budgets with dashboards rather than opinions.</li>
+    </ul>
+  </div>
+
+  <section>
+    <h2>Contract-First API Design (OpenAPI)</h2>
+    <p><b>What:</b> the OpenAPI document is the source of truth for the boundary between the Python backend (FastAPI, Django Ninja, Litestar) and the frontend(s). It's written and reviewed first, then both sides build against it, generated clients and mock servers included.</p>
+
+    <div class="flow">  ┌──────────── PR: openapi.yaml (reviewed by FE + BE + DS) ────────────┐
+  │   spectral lint  ·  oasdiff breaking-check  ·  examples present     │
+  └───────────────┬──────────────────────────────┬──────────────────────┘
+                  ▼                              ▼
+   Frontend: codegen TS client           Backend: FastAPI routes +
+   (openapi-typescript / orval)          Pydantic models (or codegen stubs)
+                  │                              │
+   Prism / MSW mock (from examples)       Mock LLM provider (fake, deterministic)
+                  │                              │
+                  └──────── contract tests (Schemathesis / Dredd) ─┘
+                                     ▼
+                       Integrate against real backend in staging</div>
+
+    <h3>The workflow step by step</h3>
+    <ol>
+      <li><b>Design</b> the resources, operations, error model (RFC 9457 <code>application/problem+json</code>) and streaming events in <code>openapi.yaml</code>. Put realistic <code>examples</code> on every response, because the mocks are built from them.</li>
+      <li><b>Review</b> it as a PR with FE, BE and (for AI fields such as <code>citations</code> and <code>confidence</code>) data science.</li>
+      <li><b>Lint</b> with Spectral (or Redocly CLI) for naming, operationIds, a 4xx/5xx on every operation, and required examples.</li>
+      <li><b>Generate</b> the clients and types, and publish them as an internal npm package or keep them generated in the monorepo.</li>
+      <li><b>Mock</b>: run Prism for a standalone mock HTTP server, or MSW inside the browser and tests.</li>
+      <li><b>Implement</b> the backend and verify it against the spec with contract tests (Schemathesis does property-based fuzzing from the spec).</li>
+      <li><b>Guard</b>: in CI, run <code>oasdiff breaking base.yaml head.yaml</code> and fail on unapproved breaks.</li>
+    </ol>
+
+    <h3>Codegen options (TypeScript)</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Tool</th><th>Output</th><th>Use when</th></tr></thead>
+      <tbody>
+        <tr><td><b>openapi-typescript</b> (+ <code>openapi-fetch</code>)</td><td>Types only (a <code>paths</code> type) plus a tiny typed fetch wrapper; no runtime bloat</td><td>You want minimal generated code and full type safety, with any framework</td></tr>
+        <tr><td><b>orval</b></td><td>Typed clients plus TanStack Query (React/Vue/Svelte/Angular), SWR or Angular hooks; can also emit <b>MSW handlers with Faker data</b> and Zod schemas</td><td>React/Next.js with TanStack Query, when you want mocks generated alongside the client</td></tr>
+        <tr><td><b>Hey API</b> (<code>@hey-api/openapi-ts</code>)</td><td>SDK + types + plugins (TanStack Query, Zod, etc.)</td><td>A modern alternative to orval with a growing plugin ecosystem</td></tr>
+        <tr><td><b>openapi-generator</b> (Java CLI)</td><td>50+ targets, including <code>typescript-angular</code> services, <code>typescript-axios</code>, Python and Java clients</td><td>Angular (it generates injectable services) or polyglot organisations; the output is heavier</td></tr>
+      </tbody>
+    </table></div>
+
+<pre><code>// openapi-typescript + openapi-fetch (React / Next.js / Vue)
+// npx openapi-typescript ./openapi.yaml -o src/api/schema.d.ts
+import createClient from "openapi-fetch";
+import type { paths } from "./api/schema";
+
+const api = createClient&lt;paths&gt;({ baseUrl: "/api" });
+
+const { data, error } = await api.POST("/v1/conversations/{id}/messages", {
+  params: { path: { id: convId } },
+  body: { content: "Summarise the contract", top_k: 5 },
+});
+// data / error are typed from the spec; a renamed field becomes a compile error</code></pre>
+
+    <h3>Mock servers: Prism vs MSW</h3>
+    <div class="grid">
+      <div class="card"><h4>Prism (Stoplight)</h4><p><code>prism mock openapi.yaml</code> starts an HTTP mock that returns your <code>examples</code> (static mode), or Faker data generated from the schemas with <code>-d</code> (dynamic mode). It validates incoming requests against the spec, which catches FE contract bugs early. <code>prism proxy</code> puts a validating proxy in front of the real backend.</p></div>
+      <div class="card"><h4>MSW (Mock Service Worker, v2)</h4><p>It intercepts requests at the network layer, in the browser through a Service Worker and in Node for Vitest/Jest/Playwright. Handlers are <code>http.post(url, () =&gt; HttpResponse.json(...))</code>. It can return a <code>ReadableStream</code> body, so it can mock SSE token streams. Orval can generate the handlers for you.</p></div>
+      <div class="card"><h4>Backend-side mock LLM</h4><p>The real FastAPI app runs with the LLM provider swapped for a fake. FE then integrates against real routing, auth and validation, and only the model is fake. This gives the highest fidelity of the three and the cost is still zero tokens.</p></div>
+    </div>
+
+<pre><code>// MSW v2 handler that mocks an SSE token stream
+import { http, HttpResponse, delay } from "msw";
+
+export const handlers = [
+  http.post("/api/v1/chat/stream", async () =&gt; {
+    const enc = new TextEncoder();
+    const tokens = ["Hello", " from", " the", " mock", "."];
+    const stream = new ReadableStream({
+      async start(controller) {
+        for (const t of tokens) {
+          await delay(40);
+          controller.enqueue(enc.encode(`event: token\ndata: ${JSON.stringify({ text: t })}\n\n`));
+        }
+        controller.enqueue(enc.encode(`event: done\ndata: {"finish_reason":"stop"}\n\n`));
+        controller.close();
+      },
+    });
+    return new HttpResponse(stream, { headers: { "Content-Type": "text/event-stream" } });
+  }),
+];</code></pre>
+
+    <h3>FastAPI-generated vs hand-written spec</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th></th><th>Code-first (FastAPI generates <code>/openapi.json</code>)</th><th>Design-first (hand-written YAML)</th></tr></thead>
+      <tbody>
+        <tr><td>Drift</td><td>None, because the spec is derived from the code</td><td>Risk of drift, so CI has to diff it against the implementation</td></tr>
+        <tr><td>Parallelism</td><td>FE waits until the BE has route stubs (stubs take hours)</td><td>FE can start on day 0 against mocks</td></tr>
+        <tr><td>Quality of spec</td><td>Depends on discipline: <code>response_model</code>, <code>responses=</code>, examples, operationIds</td><td>Deliberate: examples, error models, descriptions</td></tr>
+        <tr><td>Streaming / SSE</td><td>FastAPI can't infer event schemas from <code>StreamingResponse</code>; you add them manually with <code>responses=</code> / <code>openapi_extra</code></td><td>Written explicitly</td></tr>
+        <tr><td>Best for</td><td>Small teams and BE-led, fast-moving internal APIs</td><td>Multiple consumers, external or partner APIs, separate FE teams</td></tr>
+      </tbody>
+    </table></div>
+    <p><b>Pragmatic hybrid:</b> sketch Pydantic models plus route stubs that return examples (a "stub-first" approach), export <code>app.openapi()</code> to <code>openapi.json</code> and commit it, and review that file in the PR. You get the speed of code-first, and the spec still exists as a reviewable artefact before the logic does.</p>
+
+<pre><code class="language-python">from fastapi import FastAPI
+from fastapi.routing import APIRoute
+from pydantic import BaseModel, Field
+
+def op_id(route: APIRoute) -&gt; str:          # clean operationIds = clean generated client names
+    return f"{route.tags[0]}_{route.name}" if route.tags else route.name
+
+app = FastAPI(title="RAG API", version="1.4.0", generate_unique_id_function=op_id)
+
+class AskRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=4000, examples=["What is our refund policy?"])
+    top_k: int = Field(default=5, ge=1, le=20)
+
+class Citation(BaseModel):
+    doc_id: str
+    chunk_id: str
+    score: float
+
+class AskResponse(BaseModel):
+    answer: str
+    citations: list[Citation]
+    prompt_version: str            # surfaced for debugging and feedback loops
+
+@app.post("/v1/ask", response_model=AskResponse, tags=["qa"],
+          responses={429: {"description": "Rate limited"}, 503: {"description": "LLM unavailable"}})
+async def ask(req: AskRequest) -&gt; AskResponse: ...
+
+# CI: python -c "import json; from app import app; print(json.dumps(app.openapi()))" &gt; openapi.json
+#     oasdiff breaking main/openapi.json openapi.json --fail-on ERR</code></pre>
+
+    <div class="callout warn"><span class="label">Gotcha</span><p>Without <code>generate_unique_id_function</code>, FastAPI's default operationIds come out like <code>ask_v1_ask_post</code>, and the generated client methods are ugly and unstable. Pydantic v2 / FastAPI ≥0.99 emit <b>OpenAPI 3.1</b>, and some older generators and tools still only handle 3.0 well (for example nullable as <code>type: [string, "null"]</code> vs <code>nullable: true</code>). Check your toolchain.</p></div>
+
+    <h3>Documenting streaming endpoints (SSE) in the contract</h3>
+    <p>SSE wire format: UTF-8 text with lines <code>event:</code>, <code>data:</code>, <code>id:</code>, <code>retry:</code>, and a blank line ends each event. The contract has to pin down <b>the event names and the JSON schema of each <code>data</code> payload</b>, the terminal event, and how errors are reported once the stream has started (by then the HTTP status is already 200).</p>
+
+<pre><code># OpenAPI 3.1 style (works with today's tooling)
+paths:
+  /v1/chat/stream:
+    post:
+      operationId: chat_stream
+      requestBody:
+        content: { application/json: { schema: { $ref: "#/components/schemas/ChatRequest" } } }
+      responses:
+        "200":
+          description: |
+            SSE stream. Events in order: zero or more `token` / `citation` / `tool_call`,
+            then exactly one terminal `done` OR `error`. Each `data:` line is JSON (StreamEvent).
+          content:
+            text/event-stream:
+              schema: { type: string }
+              x-sse-events: { $ref: "#/components/schemas/StreamEvent" }   # vendor ext for docs/codegen
+components:
+  schemas:
+    StreamEvent:
+      oneOf:
+        - { $ref: "#/components/schemas/TokenEvent" }     # {type:"token", text}
+        - { $ref: "#/components/schemas/CitationEvent" }  # {type:"citation", doc_id, chunk_id}
+        - { $ref: "#/components/schemas/DoneEvent" }      # {type:"done", finish_reason, usage}
+        - { $ref: "#/components/schemas/ErrorEvent" }     # {type:"error", code, message, retryable}
+      discriminator: { propertyName: type }
+
+# OpenAPI 3.2 (Sept 2025) adds itemSchema for sequential media types:
+#   content:
+#     text/event-stream:
+#       itemSchema: { $ref: "#/components/schemas/StreamEvent" }</code></pre>
+
+<pre><code class="language-python">import json
+from fastapi.responses import StreamingResponse
+
+def sse(event: str, data: dict) -&gt; str:
+    return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+@app.post("/v1/chat/stream", responses={200: {"content": {"text/event-stream": {}}}})
+async def chat_stream(req: ChatRequest, llm: LLMProvider = Depends(get_llm)):
+    async def gen():
+        try:
+            async for tok in llm.stream(req.messages):
+                yield sse("token", {"type": "token", "text": tok})
+            yield sse("done", {"type": "done", "finish_reason": "stop"})
+        except LLMError as e:          # status is already 200: errors must be in-band
+            yield sse("error", {"type": "error", "code": e.code, "retryable": e.retryable})
+    return StreamingResponse(gen(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})</code></pre>
+
+    <div class="callout tip"><span class="label">Tip</span><p>Put a <code>type</code> discriminator inside every <code>data</code> JSON as well as using the SSE <code>event:</code> name. Clients that parse a fetch stream by hand then only need one switch, and the same schema also works for WebSockets or NDJSON. A heartbeat comment (<code>: ping\n\n</code>) every ~15 s keeps proxies and load balancers from closing idle streams. AsyncAPI is the alternative spec if the API is mostly event-driven.</p></div>
+
+    <h3>Versioning &amp; breaking-change policy</h3>
+    <dl class="kv">
+      <dt>Non-breaking (allowed in-version)</dt><dd>New endpoints, new <b>optional</b> request fields, new response fields, new enum values <i>only if</i> clients are told to tolerate unknown values, new SSE event types (if clients ignore unknown events).</dd>
+      <dt>Breaking</dt><dd>Removing or renaming a field, making an optional field required, changing a type or format, narrowing validation, changing auth, changing the semantics of a status code, reordering or removing SSE events, changing the terminal event.</dd>
+      <dt>Strategy</dt><dd>URL major version (<code>/v1</code>, <code>/v2</code>) for HTTP APIs, and SemVer on the spec's <code>info.version</code> and the generated client package. Run the old and new versions side by side.</dd>
+      <dt>Deprecation</dt><dd>Mark it <code>deprecated: true</code> in the spec, send the <code>Deprecation</code> (RFC 9745) and <code>Sunset</code> (RFC 8594) headers, set a published window (e.g. 90 days), and track usage per client before removal.</dd>
+      <dt>Enforcement</dt><dd><code>oasdiff breaking</code> in CI, a consumer-driven contract test (Pact) if there are multiple consumers, and a required reviewer from each consumer team on spec changes (CODEOWNERS).</dd>
+    </dl>
+    <div class="callout warn"><span class="label">Gotcha</span><p>AI responses change <i>semantically</i> without any schema change. A new prompt might stop returning citations, or start returning markdown where the UI expects plain text. Count output format and behavioural guarantees as part of the contract: say them explicitly in the field descriptions and test them in evals.</p></div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"I run AI features contract-first. The OpenAPI spec, streaming event schema included, is reviewed by FE and BE before implementation. We generate typed clients and Prism/MSW mocks from it, and the backend runs behind a fake LLM provider, so three teams work in parallel from day one. oasdiff in CI blocks breaking changes."</p></div>
+  </section>
+
+  <section>
+    <h2>Mock LLM Layer Design</h2>
+    <p><b>Why:</b> real LLMs are slow, cost money, rate-limit you and are non-deterministic. That breaks FE development, CI and demos. A mock layer behind an interface lets the FE integrate against the <i>real</i> backend, gives you deterministic tests, and lets you rehearse failure modes (429s, timeouts, malformed JSON) on demand.</p>
+
+    <h3>Design principles</h3>
+    <ul>
+      <li><b>Port/adapter</b>: business code depends on an <code>LLMProvider</code> protocol. Real adapters (OpenAI, Anthropic, Bedrock, vLLM, or a gateway such as LiteLLM) and <code>FakeLLM</code> implement it. Which one you get is chosen by config or env (<code>LLM_PROVIDER=fake</code>), or by FastAPI <code>dependency_overrides</code> in tests.</li>
+      <li><b>Deterministic responses</b>: canned fixtures keyed by scenario, or by a hash of (model, normalised messages). Record/replay mode captures real responses once and replays them afterwards, like VCR (<code>vcrpy</code>/<code>pytest-recording</code> at the HTTP level).</li>
+      <li><b>Realistic timing</b>: simulated TTFT plus per-token delay, so FE loading states, cancellation and backpressure actually get exercised.</li>
+      <li><b>Error injection</b>: scenarios chosen per request (e.g. an <code>X-Mock-Scenario</code> header, honoured only in non-prod) or by probability. Cover rate_limit, timeout, server_error, malformed_json, a stream dropping mid-way, content filter, and context length exceeded.</li>
+      <li><b>Same shapes as real</b>: return the usage (token counts), finish_reason and tool calls, so cost dashboards and parsers are tested too.</li>
+    </ul>
+
+<pre><code class="language-python">import asyncio, hashlib, json, random
+from dataclasses import dataclass
+from typing import AsyncIterator, Protocol
+
+class LLMError(Exception):
+    def __init__(self, code: str, retryable: bool):
+        super().__init__(code); self.code, self.retryable = code, retryable
+
+@dataclass
+class Completion:
+    text: str
+    input_tokens: int
+    output_tokens: int
+    finish_reason: str = "stop"
+
+class LLMProvider(Protocol):
+    async def complete(self, messages: list[dict], **kw) -&gt; Completion: ...
+    def stream(self, messages: list[dict], **kw) -&gt; AsyncIterator[str]: ...
+
+class FakeLLM:
+    """Deterministic, latency-simulating, fault-injecting fake. Never used in prod."""
+    def __init__(self, fixtures: dict[str, str], ttft_s=0.4, tok_s=0.03,
+                 error_rate=0.0, seed=42):
+        self.fixtures, self.ttft_s, self.tok_s = fixtures, ttft_s, tok_s
+        self.error_rate, self.rng = error_rate, random.Random(seed)
+
+    def _key(self, messages) -&gt; str:
+        return hashlib.sha256(json.dumps(messages, sort_keys=True).encode()).hexdigest()[:16]
+
+    def _answer(self, messages, scenario):
+        if scenario == "malformed_json":
+            return '{"answer": "unterminated'
+        return self.fixtures.get(scenario) or self.fixtures.get(self._key(messages)) \
+            or "Mock answer [doc-1]."
+
+    def _maybe_fail(self, scenario):
+        if scenario == "rate_limit" or self.rng.random() &lt; self.error_rate:
+            raise LLMError("rate_limit", retryable=True)
+        if scenario == "server_error":
+            raise LLMError("server_error", retryable=True)
+
+    async def complete(self, messages, scenario: str | None = None, **kw) -&gt; Completion:
+        await asyncio.sleep(self.ttft_s)
+        self._maybe_fail(scenario)
+        if scenario == "timeout":
+            await asyncio.sleep(3600)              # caller's timeout must fire
+        text = self._answer(messages, scenario)
+        return Completion(text, input_tokens=sum(len(m["content"]) // 4 for m in messages),
+                          output_tokens=len(text) // 4)
+
+    async def stream(self, messages, scenario: str | None = None, **kw):
+        await asyncio.sleep(self.ttft_s)
+        self._maybe_fail(scenario)
+        for i, tok in enumerate(self._answer(messages, scenario).split(" ")):
+            if scenario == "drop_mid_stream" and i == 3:
+                raise LLMError("stream_interrupted", retryable=True)
+            await asyncio.sleep(self.tok_s)
+            yield tok + " "</code></pre>
+
+<pre><code class="language-python"># Wiring: env-selected provider + per-request scenario (non-prod only) + test override
+from fastapi import Depends, Header, Request
+
+def get_llm(request: Request) -&gt; LLMProvider:
+    return request.app.state.llm             # set at startup from settings.LLM_PROVIDER
+
+def get_scenario(x_mock_scenario: str | None = Header(default=None)) -&gt; str | None:
+    return x_mock_scenario if settings.ENV != "prod" else None
+
+# pytest
+def test_rate_limit_is_surfaced_as_retryable(client):
+    app.dependency_overrides[get_llm] = lambda: FakeLLM({}, ttft_s=0, error_rate=1.0)
+    r = client.post("/v1/ask", json={"question": "hi"})
+    assert r.status_code == 503 and r.json()["retryable"] is True</code></pre>
+
+    <div class="callout warn"><span class="label">Gotcha</span><p>Mocks prove the <i>plumbing</i>, not the <i>quality</i>. Teams that test only against FakeLLM ship prompts that break on real model behaviour (refusals, verbose preambles, JSON wrapped in markdown fences). Keep a separate, smaller <b>live eval suite</b> that runs on prompt or model changes and nightly. Also never let the scenario header reach prod: gate it on the environment and strip it at the gateway.</p></div>
+    <div class="callout tip"><span class="label">Tip</span><p>Ready-made options: LiteLLM supports <code>mock_response=</code> on completion calls, LangChain ships <code>FakeListChatModel</code>/<code>GenericFakeChatModel</code>, and Pydantic AI has <code>TestModel</code>/<code>FunctionModel</code>. Wrap them behind your own interface anyway, so you aren't coupled to one framework.</p></div>
+  </section>
+
+  <section>
+    <h2>Consuming Streams in Modern Frontends</h2>
+
+    <h3>EventSource vs fetch + ReadableStream</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th></th><th><code>EventSource</code></th><th><code>fetch</code> + <code>ReadableStream</code></th></tr></thead>
+      <tbody>
+        <tr><td>HTTP method</td><td>GET only</td><td>Any (POST with a JSON body for chat)</td></tr>
+        <tr><td>Headers</td><td>No custom headers (no <code>Authorization</code>), only cookies via <code>withCredentials</code></td><td>Full control</td></tr>
+        <tr><td>Reconnect</td><td>Automatic, sends <code>Last-Event-ID</code> and honours <code>retry:</code></td><td>You implement it (or use <code>@microsoft/fetch-event-source</code>)</td></tr>
+        <tr><td>Parsing</td><td>Built in</td><td>You parse the <code>event:</code>/<code>data:</code> lines, handling chunks that split an event</td></tr>
+        <tr><td>Connection limit</td><td>Shares the browser's ~6-connections-per-origin cap on HTTP/1.1, so several tabs can starve each other. HTTP/2 fixes this</td><td>Same cap on HTTP/1.1</td></tr>
+        <tr><td>Cancel</td><td><code>es.close()</code></td><td><code>AbortController.abort()</code>, which the server sees as a disconnect</td></tr>
+      </tbody>
+    </table></div>
+
+<pre><code>// React hook: POST + SSE parsing over fetch, abortable
+export function useChatStream() {
+  const [text, setText] = useState("");
+  const ctrl = useRef&lt;AbortController | null&gt;(null);
+
+  async function send(body: ChatRequest) {
+    ctrl.current?.abort();
+    ctrl.current = new AbortController();
+    setText("");
+    const res = await fetch("/api/v1/chat/stream", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+      signal: ctrl.current.signal,
+    });
+    if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += value;
+      let idx;
+      while ((idx = buf.indexOf("\n\n")) !== -1) {      // events end with a blank line
+        const raw = buf.slice(0, idx); buf = buf.slice(idx + 2);
+        const data = raw.split("\n").filter(l =&gt; l.startsWith("data:"))
+                        .map(l =&gt; l.slice(5).trim()).join("\n");
+        if (!data) continue;
+        const evt = JSON.parse(data) as StreamEvent;
+        if (evt.type === "token") setText(t =&gt; t + evt.text);
+        else if (evt.type === "error") throw new Error(evt.code);
+      }
+    }
+  }
+  useEffect(() =&gt; () =&gt; ctrl.current?.abort(), []);   // cancel on unmount
+  return { text, send, stop: () =&gt; ctrl.current?.abort() };
+}</code></pre>
+
+    <h3>Next.js specifics</h3>
+    <ul>
+      <li><b>BFF proxy</b>: a Route Handler (<code>app/api/chat/route.ts</code>) attaches the server-side credentials and returns <code>new Response(upstream.body, { headers })</code>, so the stream is piped through without buffering. This keeps API keys and internal URLs out of the browser.</li>
+      <li><b>Runtime</b>: both the Node and Edge runtimes stream. Watch platform function timeouts for long agent runs. For runs longer than a few minutes, switch to a background job plus a status/resume stream.</li>
+      <li><b>Buffering traps</b>: compression middleware, nginx (<code>proxy_buffering off</code> or <code>X-Accel-Buffering: no</code>) and some CDNs buffer the whole response. The symptom is that "streaming works locally but arrives all at once in prod."</li>
+      <li><b>Server Components</b> can stream UI with Suspense, but chat token streams are usually handled in a client component.</li>
+    </ul>
+
+    <h3>Vercel AI SDK (brief)</h3>
+    <p>A TypeScript toolkit: <code>streamText</code>/<code>generateObject</code> on the server, and the <code>useChat</code> hook (<code>@ai-sdk/react</code>, plus Vue/Svelte/Angular packages) on the client. It handles message state, streaming, tool-call parts, abort and retry. Since v5 the UI message stream protocol is SSE-based, and a <b>Python backend can produce it directly</b> so <code>useChat</code> works against FastAPI. It's version-sensitive: the protocol and APIs changed between v4, v5 and v6, so pin the version. Use it when the FE is React/Next and you want chat UX quickly. Use your own contract when there are several non-TS clients or you need custom event types.</p>
+
+    <h3>Angular &amp; Vue notes</h3>
+    <div class="grid">
+      <div class="card"><h4>Angular</h4><p>Prefer services generated by <code>openapi-generator</code> (<code>typescript-angular</code>) or orval for JSON endpoints. For streams, <code>HttpClient</code> isn't designed for incremental SSE parsing, so wrap a <code>fetch</code> reader in an RxJS <code>Observable</code> (abort on unsubscribe) and push tokens into a <b>signal</b>. In zone-based apps, make sure updates trigger change detection, or run the read loop outside the zone and update the signal. Interceptors don't apply to raw fetch, so add auth manually.</p></div>
+      <div class="card"><h4>Vue / Nuxt</h4><p>A composable (<code>useChatStream</code>) returns a <code>ref</code> for the text plus <code>send</code>/<code>stop</code>, with the same fetch reader loop, and calls abort in <code>onUnmounted</code>. orval generates TanStack Vue Query hooks. In Nuxt, a server route can proxy the stream just like a Next.js BFF.</p></div>
+      <div class="card"><h4>All frameworks</h4><p>Render streaming markdown incrementally and safely: sanitise it (no raw HTML from the LLM, which is an XSS vector) and debounce re-parsing. Show the citations from the <code>citation</code> events. Always have a Stop button wired to abort.</p></div>
+    </div>
+    <div class="callout warn"><span class="label">Gotcha</span><p>If the user closes the tab but the backend keeps generating, you keep paying for tokens. The backend must check <code>await request.is_disconnected()</code> (or catch the cancellation in the generator) and cancel the upstream LLM call. Test it explicitly with the mock's slow-stream scenario.</p></div>
+  </section>
+
+  <section>
+    <h2>Prompt Versioning Outside the Codebase</h2>
+    <p><b>What:</b> prompts (templates plus model config such as model name, temperature and max_tokens) are stored in a <b>prompt registry</b> as immutable, numbered versions. <b>Labels/aliases</b> such as <code>production</code> and <code>staging</code> point at a version. The application fetches the prompt by name plus label at runtime, with caching.</p>
+    <p><b>Why outside code:</b> prompt changes are the most frequent change in an LLM app. Decoupling them from deploys lets PMs and data scientists iterate, lets you roll back in seconds without a redeploy, makes A/B tests possible, and gives a precise audit of "which prompt produced this answer".</p>
+
+    <div class="table-wrap"><table>
+      <thead><tr><th>Registry</th><th>Mechanics</th><th>Notes</th></tr></thead>
+      <tbody>
+        <tr><td><b>Langfuse</b> (OSS, self-hostable)</td><td><code>langfuse.get_prompt("rag-answer", label="production")</code> then <code>prompt.compile(question=...)</code>. Versions are auto-incremented, <code>latest</code> is set automatically, and custom labels are allowed</td><td>Client-side cache (default TTL ~60 s, configurable) with a fallback prompt. Passing the prompt object into the generation links traces to the prompt version, so you can compare metrics per version</td></tr>
+        <tr><td><b>LangSmith</b></td><td><code>client.push_prompt(...)</code>, <code>client.pull_prompt("rag-answer:prod")</code> (by commit hash or tag)</td><td>Git-like commits plus tags, a Playground, and links to datasets and experiments</td></tr>
+        <tr><td><b>MLflow ≥3</b> prompt registry</td><td><code>mlflow.genai.register_prompt(name, template)</code>, <code>mlflow.genai.load_prompt("prompts:/rag-answer@production")</code>, aliases</td><td>Fits Databricks/MLflow shops. Templates use <code>{{var}}</code>. (MLflow 2.21+ exposed it under <code>mlflow.*</code> before it moved to <code>mlflow.genai</code>.)</td></tr>
+        <tr><td>Git-based (prompts repo / YAML)</td><td>A separate repo or package with CI evals, deployed as config</td><td>Simplest and auditable, but rollback needs a release. Fine for small teams or regulated settings that need PR approval</td></tr>
+      </tbody>
+    </table></div>
+
+<pre><code class="language-python">from langfuse import get_client   # Langfuse Python SDK v3 (OTel-based)
+
+langfuse = get_client()
+
+def answer(question: str, context: str) -&gt; str:
+    prompt = langfuse.get_prompt("rag-answer", label="production",
+                                 fallback="Answer using only the context.\n{{context}}\nQ: {{question}}")
+    messages = prompt.compile(question=question, context=context)
+    cfg = prompt.config                      # e.g. {"model": "...", "temperature": 0.1}
+    with langfuse.start_as_current_generation(name="rag-answer", prompt=prompt,
+                                              model=cfg.get("model")) as gen:
+        out = llm.complete(messages, **cfg)
+        gen.update(output=out.text, usage_details={"input": out.input_tokens,
+                                                   "output": out.output_tokens})
+    return out.text
+# The trace now records prompt name + version, so dashboards slice quality/cost/latency by version</code></pre>
+
+    <h3>Promotion &amp; rollback flow</h3>
+    <div class="flow">edit in registry ──► v13 (label: staging) ──► offline eval on golden set (CI / registry webhook)
+       │                                        │ pass thresholds? (faithfulness, format, cost Δ, latency Δ)
+       │                                        ▼
+       │                           canary: 5% traffic → label production-canary
+       │                                        │ online metrics OK (thumbs, escalations, errors)
+       ▼                                        ▼
+  rollback = move "production" label back to v12   (seconds, no deploy, cache TTL applies)</div>
+
+    <div class="callout warn"><span class="label">Gotcha</span><p>(1) A prompt is coupled to its <b>model and parser</b>. Version the template, the model and the params together, and keep the output schema compatible (if the code expects <code>{"answer","citations"}</code>, a prompt edit must not change it). (2) If the registry is down, the app must not be: use a cached copy or a bundled fallback. (3) Keep access control and an audit log on who moved the production label, because a prompt edit is effectively a production deploy.</p></div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"Prompts are config with a release process. They live in a registry as immutable versions and production is just a label. A label can't move until the golden-set evals pass. Every trace carries the prompt version, so when quality drops I can tie it to a specific change and roll back by moving the label, with no deploy."</p></div>
+  </section>
+
+  <section>
+    <h2>Code Review Checklist for Non-Deterministic AI Services</h2>
+    <p>Normal review assumes the same input gives the same output. LLM calls are slow, flaky, expensive and probabilistic, and they can be prompt-injected. So the reviewer looks at <b>bounds, validation, fallbacks and evidence</b> as well as at the logic.</p>
+
+    <div class="table-wrap"><table>
+      <thead><tr><th>Area</th><th>What to check</th></tr></thead>
+      <tbody>
+        <tr><td><b>Timeouts</b></td><td>An explicit timeout on every LLM, embedding, vector DB and tool call (connect + read). An overall request deadline is propagated down. Streaming has an idle-chunk timeout.</td></tr>
+        <tr><td><b>Retries</b></td><td>Only on retryable errors (429, 5xx, timeouts), with exponential backoff plus jitter, honouring <code>Retry-After</code>, and a bounded number of attempts. SDK retries must not stack on top of your own (e.g. 2 × 3 = 6 hidden attempts). Tool side effects need idempotency keys.</td></tr>
+        <tr><td><b>Token / loop limits</b></td><td><code>max_tokens</code> set, input size budgeted (context truncation strategy), agent iteration/recursion limits, tool-call caps, and per-user/tenant rate limits.</td></tr>
+        <tr><td><b>Structured output</b></td><td>JSON-schema / native structured outputs where available, Pydantic validation on every parse, and a bounded repair/retry loop. Never <code>eval</code> or blindly trust the model's output. Enums are validated.</td></tr>
+        <tr><td><b>Fallbacks</b></td><td>A secondary model/provider or a degraded mode ("search results only"), a circuit breaker, and a user-facing message on failure. The finish reason (<code>length</code>, content filter) is handled.</td></tr>
+        <tr><td><b>Evals</b></td><td>A prompt, model or retrieval change comes with eval results on the golden set (before/after), and new behaviour comes with new eval cases. A bug fix adds a regression case. Tests use the fake LLM and are deterministic.</td></tr>
+        <tr><td><b>Security / PII</b></td><td>PII is redacted before logging or tracing, prompt-injection boundaries hold (retrieved text is treated as data, tools are least-privilege, there's an allowlist), output is sanitised before rendering, and secrets stay out of prompts.</td></tr>
+        <tr><td><b>Cost</b></td><td>Estimated tokens per request and cost per 1k requests, model choice justified, caching considered (prompt-cache-friendly static prefix), no N+1 LLM calls in loops, and usage is logged per tenant/feature.</td></tr>
+        <tr><td><b>Observability</b></td><td>Trace spans per stage, with prompt version, model, tokens, latency, cache hit and retrieval doc IDs. Correlation ID reaches the FE.</td></tr>
+        <tr><td><b>Contract</b></td><td>The spec was updated, no oasdiff breaks, SSE events are documented, and the error model is consistent.</td></tr>
+      </tbody>
+    </table></div>
+
+<pre><code class="language-python">import asyncio
+from pydantic import BaseModel, ValidationError
+from tenacity import retry, stop_after_attempt, wait_random_exponential, retry_if_exception
+
+class Answer(BaseModel):
+    answer: str
+    citations: list[str]
+
+def _retryable(e: BaseException) -&gt; bool:
+    return isinstance(e, (asyncio.TimeoutError, LLMError)) and getattr(e, "retryable", True)
+
+@retry(stop=stop_after_attempt(3), wait=wait_random_exponential(min=0.5, max=8),
+       retry=retry_if_exception(_retryable), reraise=True)
+async def call_llm(messages) -&gt; str:
+    async with asyncio.timeout(20):                     # Python 3.11+
+        return (await llm.complete(messages, max_tokens=800, temperature=0)).text
+
+async def answer_with_validation(messages) -&gt; Answer:
+    for attempt in range(2):                            # bounded repair loop
+        raw = await call_llm(messages)
+        try:
+            return Answer.model_validate_json(raw)      # Pydantic v2
+        except ValidationError as e:
+            messages = messages + [{"role": "user", "content": f"Fix JSON. Errors: {e.errors()[:3]}"}]
+    return await fallback_answer(messages)              # degraded but safe</code></pre>
+    <div class="callout tip"><span class="label">Tip</span><p>Make the checklist a PR template section ("AI changes: eval diff attached? cost delta? timeout/retry? PII?") and back it with CI: lint for missing timeouts, run the eval job on <code>prompts/**</code> changes, and add a token-budget assertion test. Reviewers shouldn't have to remember all of it.</p></div>
+    <div class="callout warn"><span class="label">Gotcha</span><p>A test that asserts the exact LLM output string is flaky even at <code>temperature=0</code>: provider-side batching, model updates and float non-determinism all change outputs. Assert properties instead (the schema is valid, the cited IDs exist in the context, the expected key fact is present), or use an LLM-as-judge with thresholds.</p></div>
+  </section>
+
+  <section>
+    <h2>Cost &amp; Latency Budgeting</h2>
+    <p><b>What:</b> explicit targets for cost per request (or per resolved conversation) and for p95 latency, with each pipeline stage given its share and monitored. Without budgets, every team adds "one more LLM call" until the feature is too slow and costs too much to run at scale.</p>
+
+    <h3>Cost: worked example</h3>
+    <p>The prices below are <b>illustrative</b> (always check current provider pricing): large model $3 / 1M input, $15 / 1M output; small model $0.25 / 1M input, $1.25 / 1M output.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Component</th><th>Tokens</th><th>Large-model cost</th></tr></thead>
+      <tbody>
+        <tr><td>System prompt + instructions</td><td>1,000 in</td><td>1,000 × $3/1M = $0.0030</td></tr>
+        <tr><td>Retrieved context (8 chunks × 500)</td><td>4,000 in</td><td>$0.0120</td></tr>
+        <tr><td>Chat history + question</td><td>1,000 in</td><td>$0.0030</td></tr>
+        <tr><td>Answer</td><td>500 out</td><td>500 × $15/1M = $0.0075</td></tr>
+        <tr><td><b>Per request</b></td><td>6,000 in / 500 out</td><td><b>$0.0255</b></td></tr>
+        <tr><td>× 1M requests / month</td><td></td><td><b>≈ $25,500 / month</b></td></tr>
+      </tbody>
+    </table></div>
+    <p><b>Optimisations:</b></p>
+    <ul>
+      <li><b>Model routing</b>: send 70% of traffic (simple FAQs) to the small model at 6,000 × 0.25/1M + 500 × 1.25/1M = $0.0021. Blended cost = 0.3 × 0.0255 + 0.7 × 0.0021 ≈ <b>$0.0091/request, about $9.1k/month (−64%)</b>. The router itself is a classifier or small-LLM call, and its cost has to be included.</li>
+      <li><b>Trim context</b>: rerank and keep the top 4 chunks instead of 8, which saves 2,000 tokens per request (≈ $0.006 on the large model). It often improves quality too, because there's less noise ("lost in the middle").</li>
+      <li><b>Prompt caching</b>: a static prefix (system prompt, tool defs, few-shots) goes first so the provider can cache it. Cached input is billed at a steep discount (roughly 50–90% off depending on the provider) and gives lower TTFT. Dynamic content goes last.</li>
+      <li><b>Semantic / exact cache</b> for repeated questions, with tenant- and permission-aware keys and a TTL tied to how often the source docs are updated.</li>
+      <li><b>Cap output</b> with <code>max_tokens</code> and concise-style instructions. Output tokens typically cost 4–5× input tokens.</li>
+      <li><b>Batch APIs</b> (often ~50% off) for offline work such as eval runs, enrichment and summarisation.</li>
+    </ul>
+
+<pre><code class="language-python">PRICES = {  # USD per 1M tokens: illustrative, load from config
+    "large": {"in": 3.00, "out": 15.00, "cached_in": 0.30},
+    "small": {"in": 0.25, "out": 1.25, "cached_in": 0.025},
+}
+
+def request_cost(model: str, in_tok: int, out_tok: int, cached_in: int = 0) -&gt; float:
+    p = PRICES[model]
+    return ((in_tok - cached_in) * p["in"] + cached_in * p["cached_in"] + out_tok * p["out"]) / 1e6
+
+assert round(request_cost("large", 6000, 500), 4) == 0.0255
+# Emit cost as a metric per tenant/feature/prompt_version; alert on cost-per-request drift</code></pre>
+
+    <h3>Latency: p95 budget split</h3>
+    <p>Target example: <b>p95 time-to-first-token ≤ 1.5 s</b> for a streaming RAG chat, plus a full answer in about 6 s at ~80–100 tokens/s.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Stage</th><th>p95 budget</th><th>Levers if over</th></tr></thead>
+      <tbody>
+        <tr><td>Gateway, auth, guardrail input check</td><td>80 ms</td><td>Cache auth, run lightweight classifiers in parallel</td></tr>
+        <tr><td>Query rewrite / routing (small model)</td><td>250 ms</td><td>Skip it for single-turn queries, or use a rule-based router</td></tr>
+        <tr><td>Embed query</td><td>50 ms</td><td>Local or self-hosted embedder, cache</td></tr>
+        <tr><td>Hybrid search (vector + BM25)</td><td>120 ms</td><td>HNSW params, pre-filtering, colocate in the same region</td></tr>
+        <tr><td>Rerank (cross-encoder, top-50 → 5)</td><td>150 ms</td><td>Fewer candidates, GPU, smaller reranker</td></tr>
+        <tr><td>LLM TTFT</td><td>700 ms</td><td>Shorter prompt, prompt caching, smaller model, provisioned throughput</td></tr>
+        <tr><td>Headroom</td><td>150 ms</td><td>Absorbs network jitter and GC</td></tr>
+        <tr><td><b>Total to first token</b></td><td><b>1.5 s</b></td><td></td></tr>
+      </tbody>
+    </table></div>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Per-stage p95s don't add up to the end-to-end p95: their sum is a conservative upper bound, because tails rarely line up. Measure the end-to-end p95 directly from traces as well. Agents make the budget harder, because each tool loop iteration adds a full LLM round trip. Set an iteration cap, run independent tools in parallel, and stream intermediate status so <i>perceived</i> latency stays low.</p></div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"I budget cost and latency per request the same way we budget memory: a p95 TTFT target split across retrieval, rerank and the LLM, and a cost-per-request ceiling enforced with per-tenant metrics. The big levers are routing easy traffic to a small model, prompt caching on a static prefix, and trimming the retrieved context. In my worked example, routing alone cut cost by about 60%."</p></div>
+  </section>
+
+  <section>
+    <h2>Mentoring &amp; Leading Cross-Functional AI Teams</h2>
+    <p>AI products cut across disciplines that measure success differently. <b>Backend</b> cares about latency, correctness and uptime. <b>Data science</b> cares about offline metrics and model quality. <b>DevOps/platform</b> cares about cost, reliability and security. <b>Frontend</b> cares about UX, streaming and error states. The architect's job is to give them one definition of "done".</p>
+
+    <div class="grid">
+      <div class="card"><h4>Shared vocabulary</h4><p>A team glossary covering groundedness/faithfulness, recall@k, TTFT vs ITL, golden set, guardrail, prompt version, p95 and token budget. Agree on metric definitions once (what counts as "hallucination"?) so debates are about data, not words.</p></div>
+      <div class="card"><h4>Eval-driven development</h4><p>Write the eval cases <i>first</i>, like TDD: a golden dataset of real questions plus expected facts and sources. Every PR touching prompts, retrieval or models shows the metric deltas. Production failures are turned into new eval cases. "Better" becomes a number.</p></div>
+      <div class="card"><h4>Pairing DS × BE</h4><p>Data scientists take notebooks to production alongside a backend engineer (typed modules, tests, async, observability). Backend engineers learn eval design and failure analysis from DS. Rotate who does on-call trace review weekly.</p></div>
+      <div class="card"><h4>RFC / ADR process</h4><p><b>RFC</b> for significant proposals, such as a new vector DB or an agent framework: problem, options, trade-offs, cost and latency estimates, eval plan, rollout. <b>ADR</b> (Context → Decision → Consequences, status) recorded in the repo, so future engineers know <i>why</i> a choice was made. Time-box discussion and name a decider.</p></div>
+      <div class="card"><h4>Blameless incident reviews</h4><p>Cover the timeline, impact, contributing factors (systemic, not personal), what went well, and action items with owners. AI incidents include quality regressions ("the bot gave wrong refund amounts"), not just outages. Every review adds an eval case and a guardrail or alert.</p></div>
+      <div class="card"><h4>Mentoring practices</h4><p>Growth plans per person, delegating ownership of components (with support), design reviews used as teaching moments, internal brown-bags on evals, prompt design and cost, and documented runbooks. Measure your success by the team's decisions when you aren't in the room.</p></div>
+    </div>
+
+    <h3>ADR template (keep it to one page)</h3>
+<pre><code># ADR-014: Use a prompt registry (Langfuse) instead of prompts in code
+Status: Accepted (2026-03-02)     Deciders: AI architect, BE lead, DS lead
+Context: Prompt edits need full deploys (~40 min); no link between answers and prompt text;
+         PMs/DS blocked on engineering for wording changes.
+Options: (a) prompts in code  (b) prompts repo + CI  (c) registry with labels
+Decision: (c) Langfuse self-hosted; production label moves only after eval gate passes.
+Consequences: + rollback in seconds, per-version metrics; − new runtime dependency
+              (mitigated: SDK cache + bundled fallback); − access control needed on labels.</code></pre>
+
+    <h3>Engineering governance cadence</h3>
+    <dl class="kv">
+      <dt>Per PR</dt><dd>AI checklist, eval diff, cost delta, contract diff.</dd>
+      <dt>Weekly</dt><dd>Trace review (sample failures, low-rated answers), cost dashboard check, eval-set grooming.</dd>
+      <dt>Per release</dt><dd>Model/prompt promotion gate, canary metrics, rollback plan confirmed.</dd>
+      <dt>Quarterly</dt><dd>Model/provider re-evaluation (price/quality frontier moves fast), ADR review, budget reset.</dd>
+    </dl>
+
+    <h3>Behavioural answers (STAR) for architect interviews</h3>
+    <details class="qa"><summary>STAR: "Tell me about a time you unblocked frontend and backend teams working in parallel." <span class="tag senior">Behavioural</span></summary>
+      <div class="answer">
+        <p><b>Situation:</b> We were building a RAG assistant. The React team was idle for two weeks waiting for the backend, and integration kept breaking on field-name mismatches.</p>
+        <p><b>Task:</b> As architect, get both teams shipping in parallel without integration churn.</p>
+        <p><b>Action:</b> I ran a half-day contract workshop and we wrote the OpenAPI spec together, including the SSE event schema (<code>token</code>/<code>citation</code>/<code>done</code>/<code>error</code>). We generated a TS client with orval and its MSW handlers, added a FakeLLM provider in the backend with error scenarios, and put Spectral and oasdiff in CI.</p>
+        <p><b>Result:</b> FE started the same week, integration took 2 days instead of the ~2 weeks it took on the previous feature, and contract-related bugs dropped to almost zero. The pattern became the default for the next three features.</p>
+      </div>
+    </details>
+    <details class="qa"><summary>STAR: "Describe a production incident involving an AI system and how you handled it." <span class="tag senior">Behavioural</span></summary>
+      <div class="answer">
+        <p><b>S:</b> After a prompt tweak meant to make answers "friendlier", the support bot started omitting policy citations, and escalations rose about 30% in a day.</p>
+        <p><b>T:</b> Restore quality fast and stop it from happening again.</p>
+        <p><b>A:</b> Traces carried the prompt version, so we identified the change within minutes and rolled back by moving the <code>production</code> label. I ran a blameless review. The contributing factors were that prompt edits bypassed evals and that the golden set had no citation-presence check. Actions: an eval gate on label promotion, a citation-presence metric, and a canary step.</p>
+        <p><b>R:</b> We recovered in under 15 minutes, and no prompt regression reached full traffic for the next two quarters. The PM who made the change helped write the new eval cases, so the review built trust instead of assigning blame.</p>
+      </div>
+    </details>
+    <details class="qa"><summary>STAR: "Tell me about a disagreement between data science and engineering you resolved." <span class="tag senior">Behavioural</span></summary>
+      <div class="answer">
+        <p><b>S:</b> DS wanted a large model plus a 20-chunk context for the best offline score. Backend objected that p95 would be over 6 s and cost about 3× budget.</p>
+        <p><b>T:</b> Reach a decision both sides would own.</p>
+        <p><b>A:</b> I turned it from opinions into an experiment. We agreed the metrics (faithfulness, answer correctness, p95 TTFT, cost per request) and ran three configurations on the golden set, including reranking down to 5 chunks and routing simple queries to a small model. I wrote up the results as an RFC and recorded the decision in an ADR.</p>
+        <p><b>R:</b> Rerank plus routing came within 1–2 points of the best quality at about 40% of the cost and a p95 under 2 s. Both leads signed off, and "measure on the golden set first" became how we settled later disputes.</p>
+      </div>
+    </details>
+    <details class="qa"><summary>STAR: "How have you mentored engineers new to Gen AI?" <span class="tag senior">Behavioural</span></summary>
+      <div class="answer">
+        <p><b>S:</b> Strong backend engineers were joining an AI team, but they treated LLM calls like deterministic functions. Their PRs had no timeouts or validation, and they asserted on exact output strings.</p>
+        <p><b>T:</b> Level them up without becoming a review bottleneck.</p>
+        <p><b>A:</b> I wrote the AI review checklist and PR template, paired each engineer with a data scientist for one feature, ran a weekly 30-minute trace-review session using real failures, and gave each person ownership of one component (retrieval, guardrails, the eval harness).</p>
+        <p><b>R:</b> Within a quarter, review comments on basic issues dropped noticeably, two engineers became go-to reviewers for AI PRs, and one led the next RFC. My own review load halved.</p>
+      </div>
+    </details>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"Leading an AI team is mostly about aligning definitions of 'good'. I make quality measurable with a shared golden eval set, I make decisions durable with RFCs and ADRs, and I make failure safe with blameless reviews that end in a new eval case. Then people from backend, DS and DevOps argue with data, not titles."</p></div>
+  </section>
+
+  <section>
+    <h2>Interview Q&amp;A</h2>
+
+    <details class="qa"><summary>What does contract-first mean for a Python AI backend and a React frontend, concretely? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>The OpenAPI document is written and reviewed before implementation, and it's the single source of truth. It covers the request/response schemas, errors (problem+json), auth, examples, and the SSE event schema for streaming. From it, the FE generates a typed client (openapi-typescript/orval) and runs mocks (Prism or MSW) built from the examples. The BE implements to the spec and is verified with contract tests (Schemathesis) and an oasdiff breaking-change gate in CI. The result is parallel work, compile-time errors for drift, and integration that's close to a non-event.</p></div>
+    </details>
+
+    <details class="qa"><summary>FastAPI already generates OpenAPI. Why would you ever hand-write the spec? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>Code-first gives you a spec that never drifts, but it only exists once code exists, so consumers wait. Its quality also depends on discipline (<code>response_model</code>, <code>responses=</code>, examples, operationIds), and FastAPI can't describe SSE event payloads for a <code>StreamingResponse</code>. Design-first suits multiple consumers, external partners or separate FE teams. My default is a hybrid: stub routes with Pydantic models that return examples, export <code>app.openapi()</code>, commit and review it, then fill in the logic. CI regenerates the spec and fails on any uncommitted diff, or on breaking changes found by oasdiff.</p></div>
+    </details>
+
+    <details class="qa"><summary>How do you document a streaming chat endpoint in OpenAPI? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>Use a <code>200</code> response with <code>content: text/event-stream</code>. The description gives the ordering rules (zero or more <code>token</code>/<code>citation</code>/<code>tool_call</code> events, then exactly one terminal <code>done</code> or <code>error</code>). The payload is a discriminated <code>oneOf</code> <code>StreamEvent</code> schema in components, so codegen still produces the types. OpenAPI 3.2 adds <code>itemSchema</code> to describe each item of a sequential media type directly. On 3.1 you reference the schema through a vendor extension or the description. Also document that errors after the first byte are in-band (the status is already 200), heartbeat comments, the <code>retry:</code>/<code>id:</code> semantics for resumption, and that clients must ignore unknown event types so the event list can grow.</p></div>
+    </details>
+
+    <details class="qa"><summary>Which API changes are breaking, and how do you enforce the policy? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>Breaking: removing or renaming fields, making optional fields required, changing types or formats, tightening validation, changing auth or status semantics, removing enum values, and removing, reordering or changing the meaning of SSE events. Non-breaking: new endpoints, optional request fields, new response fields, and new event types (given tolerant readers). Enforcement: oasdiff in CI against the main branch, CODEOWNERS so consumer teams must approve spec changes, SemVer on the generated client package, <code>/v2</code> for majors running alongside <code>/v1</code>, and <code>deprecated: true</code> plus <code>Deprecation</code>/<code>Sunset</code> headers with a published window and usage tracking before removal.</p></div>
+    </details>
+
+    <details class="qa"><summary>Design a mock LLM layer so three teams can work in parallel. <span class="tag senior">Architect</span></summary>
+      <div class="answer"><ul>
+        <li>An <code>LLMProvider</code> protocol (<code>complete</code>, <code>stream</code>, and tool calls) that all business code depends on. Real adapters sit behind a gateway, and <code>FakeLLM</code> is chosen by env or config, or by <code>dependency_overrides</code> in tests.</li>
+        <li>Deterministic output: fixtures keyed by scenario or by a hash of the messages, plus record/replay for realistic content.</li>
+        <li>Simulated TTFT and per-token delay so the FE builds real loading, streaming and cancel UX.</li>
+        <li>Error injection via an <code>X-Mock-Scenario</code> header (non-prod only) or probability: 429, 5xx, timeout, malformed JSON, mid-stream drop, length cutoff.</li>
+        <li>Realistic usage and finish_reason fields so cost metrics and parsers are exercised.</li>
+        <li>FE uses the real backend with the fake model (high fidelity), or MSW/Prism when the BE isn't up yet. DS iterates on prompts against the real model in a sandbox, and a live eval suite closes the gap the mocks leave.</li>
+      </ul></div>
+    </details>
+
+    <details class="qa"><summary>Why not just use EventSource in the browser? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p><code>EventSource</code> only supports GET, can't set custom headers (so no bearer token, only cookies via <code>withCredentials</code>), and can't send a JSON body. A chat request with a long history and an Authorization header doesn't fit. It also shares the ~6-connections-per-origin limit on HTTP/1.1. Its strengths are automatic reconnect with <code>Last-Event-ID</code> and built-in parsing. For LLM chat I use <code>fetch</code> POST + <code>ReadableStream</code> + <code>TextDecoderStream</code> with my own parser (handling events split across chunks) and <code>AbortController</code> for stop and unmount. <code>@microsoft/fetch-event-source</code> provides EventSource semantics over fetch. EventSource is still fine for GET notification feeds that use cookie auth.</p></div>
+    </details>
+
+    <details class="qa"><summary>Streaming works locally but the whole answer arrives at once in production. Debug it. <span class="tag senior">Scenario</span></summary>
+      <div class="answer"><p>Something in the path is buffering. Check hop by hop with <code>curl -N</code>: hit the app directly, then the ingress, then the CDN. Usual culprits: nginx <code>proxy_buffering</code> (set <code>X-Accel-Buffering: no</code> or turn it off for the route), gzip/compression middleware (GZipMiddleware buffers small chunks), a CDN or API gateway that doesn't support streaming, a Next.js BFF that does <code>await upstream.text()</code> instead of piping <code>upstream.body</code>, a serverless platform without response streaming, or a corporate proxy. Also confirm the generator really yields incrementally and isn't building a list first, and that <code>Cache-Control: no-cache</code> is set. Add heartbeats so idle timeouts don't kill long tool steps.</p></div>
+    </details>
+
+    <details class="qa"><summary>The user closes the tab mid-answer. What should happen on the backend? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>The server should detect the disconnect (<code>await request.is_disconnected()</code> in the loop, or the <code>CancelledError</code>/<code>GeneratorExit</code> raised when Starlette cancels the generator) and cancel the upstream LLM stream and any pending tool calls, so you stop paying for tokens and free concurrency slots. Record partial usage for billing and mark the trace as cancelled. If the agent run must survive disconnects (long jobs), decouple it: run it as a background task with a run ID, persist events, and let the client resume via <code>Last-Event-ID</code> or poll. On the FE, abort on unmount and on Stop.</p></div>
+    </details>
+
+    <details class="qa"><summary>Why version prompts outside the codebase? What are the risks? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>Benefits: prompt iteration is decoupled from deploys, rollback takes seconds (move the label), A/B and canary tests by label become possible, non-engineers can contribute, and traces link answers to exact prompt versions for debugging and per-version metrics. Risks: a prompt change is a production change that bypasses code review unless you gate it, so require evals before moving <code>production</code>, apply RBAC and keep an audit log. The registry becomes a runtime dependency, so mitigate with an SDK cache and a bundled fallback. Prompt, model and parser are coupled, so version the config with the template and keep the output schema stable. For regulated settings, a Git-based prompts repo with PR approval may be preferable.</p></div>
+    </details>
+
+    <details class="qa"><summary>Walk through promoting and rolling back a prompt change. <span class="tag">Scenario</span></summary>
+      <div class="answer"><p>Create a new version (v13) in the registry and label it <code>staging</code>. A webhook or CI job runs the golden-set evals (faithfulness, correctness, format validity, refusal rate) plus cost and latency deltas against v12. If the thresholds pass, canary it (e.g. 5% of traffic via a canary label, or a feature flag choosing between labels) and watch online metrics: thumbs down, escalations, validation failures, cost. Then move <code>production</code> to v13. Rollback means moving the label back to v12. It takes effect after the SDK cache TTL (e.g. 60 s), and you can trigger a cache refresh if that's too slow. Every trace shows which version served it, so the impact analysis is just a query.</p></div>
+    </details>
+
+    <details class="qa"><summary>What's on your code-review checklist for an LLM-backed endpoint? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>Timeouts on every external call plus an overall deadline. Bounded retries with jitter on retryable errors only, with no stacked SDK retries. Idempotency for tool side effects. <code>max_tokens</code>, a context budget and agent iteration caps. Structured output with Pydantic validation and a bounded repair loop. Handling of the <code>length</code>/content-filter finish reasons. A fallback model or degraded mode and a circuit breaker. Eval results for prompt or model changes, and tests on a fake LLM that assert properties, not exact strings. PII redaction in logs and traces, prompt-injection boundaries, sanitised rendering. Cost estimate and per-tenant usage metrics. Trace spans with prompt version and token counts. Spec updated with no breaking diff.</p></div>
+    </details>
+
+    <details class="qa"><summary>How do you test non-deterministic code in CI without flakiness? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>Use layers. (1) Unit and integration tests run against FakeLLM or recorded cassettes, so they're deterministic, fast and free, and they cover parsing, retries, timeouts and error paths through injected scenarios. (2) Contract tests against the spec. (3) An eval suite against the real model, run on prompt, model or retrieval changes and nightly. It asserts on aggregate metrics with thresholds (e.g. faithfulness ≥ 0.85 and no more than 2 points of regression), not on individual strings, and it's averaged over several samples where variance matters. Property assertions include: the schema is valid, cited IDs are in the retrieved set, required facts are present, and length is within bounds. LLM-as-judge is calibrated against human labels. Keep the eval job separate from the PR-blocking unit tests, or make it required only for paths like <code>prompts/**</code>.</p></div>
+    </details>
+
+    <details class="qa"><summary>Estimate the monthly LLM cost for a RAG chatbot and propose savings. <span class="tag senior">Scenario</span></summary>
+      <div class="answer"><p>Per request: 1k system + 4k context + 1k history = 6k input and 500 output. At illustrative large-model prices of $3/$15 per 1M, that's 6000×3/1M + 500×15/1M = $0.018 + $0.0075 = $0.0255. At 1M requests/month it's about $25.5k. Savings: route around 70% of simple queries to a small model ($0.25/$1.25), giving a blended ~$0.0091 (≈ $9.1k/month). Rerank down to 4 chunks (−2k tokens). Cache the static prefix (cached input is roughly 50–90% cheaper). Add a semantic cache for FAQs. Cap the output. Use batch APIs for offline evals. Add per-tenant cost metrics and alerts so a bad prompt that doubles context gets caught the same day. Agent flows multiply cost by the number of LLM calls per request, so budget per <i>task</i>, not per call.</p></div>
+    </details>
+
+    <details class="qa"><summary>Your p95 latency SLO is 1.5 s TTFT and you're at 3.2 s. Where do you look? <span class="tag senior">Scenario</span></summary>
+      <div class="answer"><p>Start with the per-span trace breakdown at p95 rather than guessing. Typical findings: sequential stages that could run in parallel (guardrail check alongside retrieval), a query-rewrite LLM call on every turn (skip it for single-turn questions, or use a small model), reranking 100+ candidates on CPU (cut it to 30–50, or use a GPU or smaller reranker), a bloated prompt (more input means slower prefill, so trim chunks and enable prompt caching), cross-region calls between app, vector DB and model, cold starts, or rate-limit retries hiding in the tail. Then allocate a budget per stage and alert on each. If the model's TTFT itself is the problem, consider a smaller or faster model, provisioned throughput, or self-hosted vLLM with prefix caching. Streaming status events ("Searching documents…") improve perceived latency while you fix the real latency.</p></div>
+    </details>
+
+    <details class="qa"><summary>Your agent loops forever in production and burns money. What do you do now, and what afterwards? <span class="tag senior">Scenario</span></summary>
+      <div class="answer"><p><b>Now:</b> kill switch / feature flag to stop it, or force a fallback mode. Make sure the iteration cap and per-run token budget are enforced (LangGraph's <code>recursion_limit</code> or your own loop counter), and rate-limit the affected tenant. <b>Diagnose</b> from traces: a repeated tool call with the same arguments usually means a tool error message the model can't act on, a missing stop condition, or a prompt version change. Check prompt and model versions against the time it started. <b>After:</b> run a blameless review, then add a hard cost ceiling per run, loop detection (same tool and args N times), clearer tool error contracts, a regression eval case for the scenario, and an alert on tokens-per-run anomalies.</p></div>
+    </details>
+
+    <details class="qa"><summary>Angular team asks how to consume your SSE stream. What do you tell them? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>Use the generated services (openapi-generator <code>typescript-angular</code> or orval) for the JSON endpoints. For the stream, wrap a <code>fetch</code> POST reader in an RxJS <code>Observable</code> that parses SSE events using our <code>StreamEvent</code> types and aborts on unsubscribe, then push tokens into a signal. Because it's raw fetch, HttpClient interceptors don't run, so add auth and correlation headers in the wrapper. Handle the terminal <code>error</code> event explicitly, since the HTTP status is already 200. Ignore unknown event types so we can add new events without breaking them. In zone-based apps, make sure the updates trigger change detection.</p></div>
+    </details>
+
+    <details class="qa"><summary>When would you adopt the Vercel AI SDK, and when not? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>Adopt it when the FE is React/Next.js (or uses its Vue/Svelte/Angular packages) and you want chat UX quickly: <code>useChat</code> handles message state, streaming, tool-call parts, stop and retry. A FastAPI backend can emit its UI message stream protocol directly. Avoid tying your public contract to it when you have multiple non-JS consumers (mobile, partners), custom event types, or strict control over the wire format. Its protocol has changed across major versions (v4 → v5 → v6), so you'd be coupling the backend contract to an FE library's release cadence. A middle path is to keep your own SSE contract as the source of truth and adapt it to the AI SDK protocol in the Next.js BFF.</p></div>
+    </details>
+
+    <details class="qa"><summary>How do you get backend engineers and data scientists to collaborate effectively? <span class="tag senior">Leadership</span></summary>
+      <div class="answer"><p>Start with a shared definition of success: a golden eval set and agreed metrics, plus latency and cost budgets. Then DS optimises quality within constraints BE accepts. Pair them on features (DS owns the prompt, retrieval and eval design, BE owns the service, contracts and observability) and rotate. Give them shared tooling: one repo or package for prompts and evals, the same tracing UI, the same notebooks-to-modules path. Make decisions through RFCs with experiment data, and record them as ADRs. Run shared rituals such as a weekly trace review and blameless postmortems. Celebrate eval improvements and reliability improvements equally.</p></div>
+    </details>
+
+    <details class="qa"><summary>How do you handle a senior engineer who resists eval-driven development ("we'll just test manually")? <span class="tag senior">Behavioural</span></summary>
+      <div class="answer"><p>Understand the objection first. It's usually the cost of building a dataset or distrust of LLM-as-judge. Lower the cost: start with 30–50 real questions from logs, not 1,000. Show value with their own pain, for example replaying a recent regression that the eval would have caught in minutes. Give them ownership of the harness design, and agree a trial period with a success criterion. If the evidence convinces them, make the eval gate the standard. If a concern holds up (e.g. judge drift), adopt their fix, such as human calibration samples. I'd rather have a sceptic improving the system than one complying grudgingly.</p></div>
+    </details>
+
+    <details class="qa"><summary>What goes into an RFC for introducing a new agent framework? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>The problem and the goals and non-goals. The current pain, with evidence. Options (e.g. LangGraph vs plain function-calling loop vs Pydantic AI vs managed agent services) compared on control flow, state/persistence, HITL, observability, testability (can we fake the model?), lock-in, team skills and maturity. Prototype results on 2–3 representative tasks, with eval scores, latency and cost per task. Security (tool permissions, sandboxing). A migration and rollout plan with a rollback path. Ownership and training. Open questions. Time-box comments, name a decider, and record the outcome as an ADR including the rejected options and why.</p></div>
+    </details>
+
+    <details class="qa"><summary>How do you run a blameless incident review for an AI quality regression? <span class="tag">Leadership</span></summary>
+      <div class="answer"><p>Treat a quality regression (wrong answers, missing citations, toxic output) as a real incident with severity based on user impact. Build the timeline from traces, deploys and prompt/model version changes. Ask "how did the system allow this?" rather than "who did it?". Typical contributing factors are a missing eval case, a prompt change that bypassed the gate, a provider model update, or stale indexed data. Actions with owners and dates: a new eval case (always), a guardrail or alert, a process fix (eval-gated label promotion, pinned model versions), and docs or runbook updates. Share it widely; people trust the process when they see that reporting a mistake leads to fixes, not blame.</p></div>
+    </details>
+
+    <details class="qa"><summary>How do you set and enforce cost/latency budgets across teams without becoming a bottleneck? <span class="tag senior">Leadership</span></summary>
+      <div class="answer"><p>Make the budgets explicit product requirements (e.g. ≤ $0.01/request and p95 TTFT ≤ 1.5 s) agreed with product and finance. Give each pipeline stage an owner and a slice. Automate enforcement with per-request cost and latency metrics tagged by feature, tenant and prompt version, dashboards, anomaly alerts, a cost-delta check in the PR template, and gateway-level limits (per-tenant token quotas, max_tokens caps). Teams can trade within their slice. Exceeding the total needs an RFC with evidence (e.g. a bigger model that resolves 15% more tickets may be worth it). Review quarterly, because model prices and capabilities move fast.</p></div>
+    </details>
+  </section>
+
+  <section>
+    <h2>Last-minute cheat sheet</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Topic</th><th>Must-remember</th></tr></thead>
+      <tbody>
+        <tr><td>Contract-first chain</td><td>OpenAPI YAML → Spectral lint → codegen (openapi-typescript + openapi-fetch / orval / Hey API / openapi-generator) → mocks (Prism, MSW v2) → Schemathesis contract tests → oasdiff breaking check</td></tr>
+        <tr><td>FastAPI spec</td><td><code>app.openapi()</code> / <code>/openapi.json</code>, OpenAPI 3.1 (FastAPI ≥0.99), <code>generate_unique_id_function</code> for clean operationIds, <code>responses=</code> for extra statuses</td></tr>
+        <tr><td>SSE format</td><td><code>event:</code>, <code>data:</code>, <code>id:</code>, <code>retry:</code>, blank line ends the event, <code>: comment</code> heartbeat; <code>text/event-stream</code>; <code>Cache-Control: no-cache</code>; <code>X-Accel-Buffering: no</code></td></tr>
+        <tr><td>SSE in OpenAPI</td><td>3.1: description + <code>oneOf</code> StreamEvent with a <code>type</code> discriminator; 3.2 (Sept 2025): <code>itemSchema</code>. Terminal <code>done</code>/<code>error</code>; errors are in-band after 200</td></tr>
+        <tr><td>EventSource limits</td><td>GET only, no custom headers, ~6 connections/origin on HTTP/1.1, auto-reconnect with <code>Last-Event-ID</code>. Use fetch + ReadableStream + AbortController for POST</td></tr>
+        <tr><td>Versioning</td><td>Additive only within a major; <code>/v2</code> for breaks; <code>deprecated: true</code>, <code>Deprecation</code> (RFC 9745) + <code>Sunset</code> (RFC 8594) headers; errors as RFC 9457 problem+json</td></tr>
+        <tr><td>Mock LLM</td><td>Protocol interface, FakeLLM, fixtures/record-replay, TTFT + per-token delay, error scenarios (429, 5xx, timeout, malformed JSON, mid-stream drop), realistic usage fields, non-prod-only scenario header</td></tr>
+        <tr><td>Prompt registries</td><td>Langfuse <code>get_prompt(name, label="production")</code> + <code>compile()</code>, cache TTL ~60 s; LangSmith <code>pull_prompt("name:tag")</code>; MLflow ≥3 <code>mlflow.genai.load_prompt("prompts:/name@alias")</code></td></tr>
+        <tr><td>Prompt governance</td><td>Immutable versions, labels for production/staging, eval gate before promotion, canary, rollback = move the label, version recorded in traces, RBAC + audit log</td></tr>
+        <tr><td>AI review checklist</td><td>Timeouts · bounded retries + jitter · max_tokens/iteration caps · Pydantic validation + repair · fallback/circuit breaker · eval diff · PII · injection · cost delta · tracing · spec diff</td></tr>
+        <tr><td>Cost formula</td><td>(in_tok × in_price + out_tok × out_price) / 1M × calls per request; output costs ~4–5× input; cached input is ~50–90% cheaper; batch APIs ~50% off</td></tr>
+        <tr><td>Worked numbers</td><td>6k in / 500 out at $3/$15 = $0.0255/request → $25.5k per 1M requests; 70% routed to a small model → ~$0.009 (−64%)</td></tr>
+        <tr><td>Latency budget (example)</td><td>p95 TTFT 1.5 s = gateway 80 + rewrite 250 + embed 50 + search 120 + rerank 150 + LLM TTFT 700 + headroom 150 ms. The sum of per-stage p95s is an upper bound</td></tr>
+        <tr><td>Leadership toolkit</td><td>Glossary · golden eval set · eval-driven development · DS×BE pairing · RFC → ADR · blameless postmortems (+ an eval case each time) · weekly trace review · quarterly model re-evaluation</td></tr>
+        <tr><td>STAR shape</td><td>Situation (1–2 sentences) → Task (your responsibility) → Action (what <i>you</i> did, specific tools and decisions) → Result (numbers, plus what became standard)</td></tr>
+      </tbody>
+    </table></div>
+    <div class="callout tip"><span class="label">Tip</span><p>For behavioural answers, prepare 4–5 real stories (parallelising teams, an incident, a disagreement, mentoring, a cost or latency win) and map each to several questions. Always end with a measurable result and what changed in the team's process afterwards.</p></div>
+  </section>
+</main>
+</div>
+<script src="assets/app.js"></script>
+</body>
+</html>

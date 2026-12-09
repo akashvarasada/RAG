@@ -1,0 +1,676 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2. Agentic AI &amp; Multi-Agent Orchestration — Quick Revision</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-title="2. Agentic AI &amp; Multi-Agent Orchestration">
+<div class="layout">
+<aside class="sidebar"></aside>
+<main>
+  <h1>Agentic AI &amp; Multi-Agent Orchestration</h1>
+  <p class="subtitle">Frameworks (LangGraph, CrewAI, AutoGen, LlamaIndex, NeMo Agent Toolkit), agent control and reliability (tool calling, structured output, loop limits, HITL), memory and context management, patterns and protocols.</p>
+
+  <div class="tldr">
+    <h3>TL;DR — 60-second recap</h3>
+    <ul>
+      <li><b>Agent</b> = an LLM in a loop that picks tools, observes results and decides when to stop. <b>Workflow</b> = control flow fixed by code. Start with workflows and give the LLM control only where you need it.</li>
+      <li><b>LangGraph</b>: low-level, explicit <code>StateGraph</code> (state + nodes + edges + reducers), cycles allowed, <b>checkpointers</b> give durable execution, time travel and HITL. Pick it when you need control and auditability.</li>
+      <li><b>CrewAI</b>: role-based (role/goal/backstory) Agents + Tasks + Crew with a <b>sequential or hierarchical</b> process. <b>Flows</b> add deterministic, event-driven orchestration. Fastest to prototype.</li>
+      <li><b>AutoGen</b>: conversational multi-agent. v0.4 (Jan 2025) was a rewrite onto an async <b>actor model</b> (core / agentchat / ext). Microsoft has since folded it, with Semantic Kernel, into <b>Microsoft Agent Framework</b>. AG2 is the community fork of the 0.2 API.</li>
+      <li><b>LlamaIndex</b>: event-driven <b>Workflows</b> (<code>@step</code>, typed Events, <code>Context</code>) plus <code>FunctionAgent</code> / <code>AgentWorkflow</code>. Strongest when the agent sits on top of a lot of retrieval.</li>
+      <li><b>NeMo Agent Toolkit (NAT)</b>: NVIDIA's framework-agnostic layer. YAML config, the <code>nat</code> CLI, wraps LangChain / LlamaIndex / CrewAI etc., and adds <b>profiling, evaluation and observability</b>. It sits beside your framework, it does not replace it.</li>
+      <li><b>Reliability levers</b>: strict JSON-schema tool calling, constrained decoding, Pydantic validation plus retry (Instructor), step limits (<code>recursion_limit</code> → <code>GraphRecursionError</code>), no-progress / cycle detection, timeouts, budgets, idempotent tools.</li>
+      <li><b>HITL</b> in LangGraph: <code>interrupt(payload)</code> inside a node, then resume with <code>Command(resume=value)</code> on the same <code>thread_id</code>. This needs a checkpointer. On resume the node <b>re-runs from the top</b>.</li>
+      <li><b>Memory</b>: short-term = thread state (checkpointer). Long-term = cross-thread <b>Store</b> (namespaces, optional semantic search) holding semantic, episodic and procedural memory.</li>
+      <li><b>Context overflow</b>: trim (sliding window by tokens), summarise older turns, truncate or offload tool outputs, keep tool-call/tool-result pairs intact, reserve output tokens.</li>
+      <li><b>Patterns</b>: ReAct, plan-and-execute, supervisor (hub-and-spoke), swarm / handoff (peer-to-peer), map-reduce (<code>Send</code>), reflection / evaluator-optimizer.</li>
+      <li><b>Protocols</b>: <b>MCP</b> = agent ↔ tools/data (JSON-RPC, stdio or Streamable HTTP). <b>A2A</b> = agent ↔ agent (Agent Card, tasks, artifacts). They complement each other.</li>
+    </ul>
+  </div>
+
+  <section>
+    <h2>Agents vs workflows: the mental model</h2>
+    <p>An <b>agentic system</b> is any system where an LLM controls some of the flow. It is a spectrum, not a yes/no:</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Level</th><th>Who decides the next step</th><th>Example</th><th>Risk / cost</th></tr></thead>
+      <tbody>
+        <tr><td>Single LLM call</td><td>Code</td><td>Classify a ticket</td><td>Lowest</td></tr>
+        <tr><td>Chain / workflow</td><td>Code (fixed DAG)</td><td>Retrieve → generate → validate</td><td>Low, predictable</td></tr>
+        <tr><td>Router</td><td>LLM picks one branch</td><td>Intent routing to sub-pipelines</td><td>Low–medium</td></tr>
+        <tr><td>Tool-calling agent (ReAct)</td><td>LLM in a loop picks tools and when to stop</td><td>Support agent with 8 tools</td><td>Medium: loops, cost variance</td></tr>
+        <tr><td>Multi-agent</td><td>Several LLMs plus a coordinator or handoffs</td><td>Research → write → review crew</td><td>Highest: token blow-up, error compounding, hard debugging</td></tr>
+      </tbody>
+    </table></div>
+    <div class="flow">            ┌──────────────── loop until stop / limit ────────────────┐
+User ──► LLM ──► tool_calls? ──yes──► execute tools ──► append ToolMessages ──┘
+                     │
+                     no ──► final answer (optionally validated against a schema)</div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"I default to the least autonomy that solves the problem. I build a deterministic workflow first and add LLM-driven routing or loops only where the input really varies. Every loop gets a step budget, a cost budget and a human gate before irreversible actions."</p></div>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Multi-agent is not automatically better. Each extra agent adds tokens (context is re-sent at every hop), latency, and error compounding: with 95% per-step reliability, 10 chained steps succeed about 60% of the time. Use multiple agents when you need separate tool sets or prompts, parallel work, or context isolation, not to look sophisticated.</p></div>
+  </section>
+
+  <section>
+    <h2>LangGraph: stateful graph workflows</h2>
+    <p>LangGraph (LangChain Inc.; <b>1.0 GA Oct 2025</b>) is a low-level orchestration runtime modelled on Pregel / BSP. Execution proceeds in <b>super-steps</b>: every node scheduled in a step runs (in parallel if there are several), their state updates are merged through <b>reducers</b>, and the next nodes are chosen by edges. It does not require LangChain models. Any Python function can be a node.</p>
+    <dl class="kv">
+      <dt>State</dt><dd>A <code>TypedDict</code>, dataclass or Pydantic model. It is the shared data every node reads, and each node returns a <b>partial update</b>.</dd>
+      <dt>Reducer</dt><dd>Per-key merge function set with <code>Annotated[type, reducer]</code>. With no reducer the key is overwritten. <code>add_messages</code> appends, updates by message id, and supports <code>RemoveMessage</code>. <code>operator.add</code> concatenates lists.</dd>
+      <dt>Node</dt><dd><code>def node(state) -&gt; dict</code> (sync or async). It can also accept <code>config</code> and an injected <code>store</code>.</dd>
+      <dt>Edge</dt><dd><code>add_edge(a, b)</code> is fixed. <code>add_conditional_edges(src, router_fn, path_map)</code> picks the next node(s) at runtime. Special nodes: <code>START</code>, <code>END</code>.</dd>
+      <dt>Command</dt><dd>Return <code>Command(update={...}, goto="node")</code> from a node to update state and route in one step, which is how handoffs work. Also used as <code>Command(resume=...)</code> for HITL.</dd>
+      <dt>Send</dt><dd><code>Send("node", sub_state)</code> returned from a conditional edge does dynamic fan-out (map-reduce) over N items.</dd>
+      <dt>Checkpointer</dt><dd>Saves a state snapshot after every super-step, keyed by <code>thread_id</code>. This is what makes memory, HITL, time travel and fault-tolerant resume possible.</dd>
+      <dt>Store</dt><dd>Cross-thread key-value store (namespaced, optional vector search) for long-term memory.</dd>
+    </dl>
+
+    <h3>Core example: a ReAct-style tool loop as a graph</h3>
+<pre><code class="language-python">from typing import Annotated, TypedDict
+from langchain_core.messages import AnyMessage
+from langchain.chat_models import init_chat_model
+from langchain_core.tools import tool
+from langgraph.graph import StateGraph, START, END
+from langgraph.graph.message import add_messages
+from langgraph.prebuilt import ToolNode, tools_condition
+from langgraph.checkpoint.memory import InMemorySaver   # alias: MemorySaver
+
+@tool
+def get_order(order_id: str) -&gt; dict:
+    """Look up an order by id."""
+    return {"id": order_id, "status": "shipped"}
+
+class State(TypedDict):
+    messages: Annotated[list[AnyMessage], add_messages]   # reducer: append/merge
+    steps: int                                            # no reducer: overwrite
+
+llm = init_chat_model("openai:gpt-4.1-mini").bind_tools([get_order])
+
+def agent(state: State) -&gt; dict:
+    return {"messages": [llm.invoke(state["messages"])],
+            "steps": state.get("steps", 0) + 1}
+
+g = StateGraph(State)
+g.add_node("agent", agent)
+g.add_node("tools", ToolNode([get_order]))
+g.add_edge(START, "agent")
+g.add_conditional_edges("agent", tools_condition)   # -&gt; "tools" or END
+g.add_edge("tools", "agent")                        # the cycle
+app = g.compile(checkpointer=InMemorySaver())
+
+cfg = {"configurable": {"thread_id": "user-42"}, "recursion_limit": 25}
+out = app.invoke({"messages": [("user", "Where is order 7?")]}, cfg)</code></pre>
+    <div class="callout tip"><span class="label">Tip</span><p>Prebuilt agent: <code>langgraph.prebuilt.create_react_agent</code> was the classic helper. In <b>LangChain 1.0</b> the recommended entry point is <code>langchain.agents.create_agent</code>, which is built on LangGraph and adds <b>middleware</b> (for example summarisation, HITL and PII middleware). Write a custom <code>StateGraph</code> when you need non-standard control flow.</p></div>
+
+    <h3>Conditional edges and routing</h3>
+<pre><code class="language-python">from typing import Literal
+
+def route(state: State) -&gt; Literal["refund", "faq", "__end__"]:
+    intent = state["intent"]
+    if intent == "refund":
+        return "refund"
+    return "faq" if intent == "question" else "__end__"
+
+g.add_conditional_edges("classify", route)   # Literal return type documents the targets
+# or explicit map: g.add_conditional_edges("classify", fn, {"r": "refund", "q": "faq", "x": END})</code></pre>
+
+    <h3>Checkpointers</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Checkpointer</th><th>Package</th><th>Use</th></tr></thead>
+      <tbody>
+        <tr><td><code>InMemorySaver</code> (<code>MemorySaver</code>)</td><td><code>langgraph.checkpoint.memory</code></td><td>Tests and notebooks. Lost on restart, not shared across processes.</td></tr>
+        <tr><td><code>SqliteSaver</code> / <code>AsyncSqliteSaver</code></td><td><code>langgraph-checkpoint-sqlite</code></td><td>Local apps, single node</td></tr>
+        <tr><td><code>PostgresSaver</code> / <code>AsyncPostgresSaver</code></td><td><code>langgraph-checkpoint-postgres</code></td><td>Production. Call <code>.setup()</code> once to create tables.</td></tr>
+        <tr><td>Redis, MongoDB and others</td><td>community / partner packages</td><td>When those are already in your stack</td></tr>
+      </tbody>
+    </table></div>
+<pre><code class="language-python">from langgraph.checkpoint.postgres import PostgresSaver
+
+DB_URI = "postgresql://app:pw@db:5432/agents"
+with PostgresSaver.from_conn_string(DB_URI) as cp:
+    cp.setup()                                  # run once / in migrations
+    app = g.compile(checkpointer=cp)
+    app.invoke(inp, {"configurable": {"thread_id": tid}})
+    snap = app.get_state({"configurable": {"thread_id": tid}})   # .values, .next, .tasks
+    history = list(app.get_state_history({"configurable": {"thread_id": tid}}))  # time travel</code></pre>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Checkpoints grow with every super-step, because each one stores the full state (only changed channels are written, but message lists keep growing). Set retention / TTL, keep large blobs (files, big tool outputs) out of state and store references instead, and use the async saver inside async apps (FastAPI) so you do not block the event loop.</p></div>
+
+    <h3>Human-in-the-loop: <code>interrupt()</code> and <code>Command</code></h3>
+<pre><code class="language-python">from langgraph.types import interrupt, Command
+
+def approve_refund(state: State) -&gt; Command[Literal["do_refund", "reject"]]:
+    # Pauses the graph; payload is surfaced to the caller under "__interrupt__"
+    decision = interrupt({"action": "refund", "amount": state["amount"],
+                          "question": "Approve?"})
+    if decision["approved"]:
+        return Command(goto="do_refund", update={"approver": decision["by"]})
+    return Command(goto="reject")
+
+app = g.compile(checkpointer=cp)
+cfg = {"configurable": {"thread_id": "t-1"}}
+res = app.invoke({"amount": 900}, cfg)        # stops; res["__interrupt__"] has payload
+# ...hours later, from an approval UI / API:
+app.invoke(Command(resume={"approved": True, "by": "alice"}), cfg)</code></pre>
+    <ul>
+      <li>Static breakpoints also exist: <code>compile(interrupt_before=["tools"])</code> / <code>interrupt_after</code>. They are mostly used for debugging. Dynamic <code>interrupt()</code> is the recommended way to build HITL.</li>
+      <li>HITL patterns: <b>approve / reject</b> a tool call, <b>edit</b> tool arguments or state, <b>review</b> generated output, <b>ask for missing input</b>.</li>
+      <li>Edit state from outside with <code>app.update_state(cfg, values, as_node=...)</code>. That creates a new checkpoint (a fork).</li>
+    </ul>
+    <div class="callout warn"><span class="label">Gotcha</span><p>On resume, the <b>whole node re-executes from its first line</b>, and <code>interrupt()</code> then returns the resume value. Any side effect placed <i>before</i> the interrupt (sending an email, charging a card) runs twice. Put side effects after the interrupt or in a separate node, and make them idempotent. If a node has several interrupts, they are matched to resume values <b>by order</b>, so do not call them conditionally in a varying order.</p></div>
+
+    <h3>Recursion limit and <code>GraphRecursionError</code></h3>
+    <p><code>recursion_limit</code> caps the number of <b>super-steps</b> per invocation (it does not count LLM calls). It is set in the run config, not at compile time. The default has long been <b>25</b>. Recent releases may raise it, so check your version. When the limit is hit, <code>langgraph.errors.GraphRecursionError</code> is raised.</p>
+<pre><code class="language-python">from langgraph.errors import GraphRecursionError
+from langgraph.managed import RemainingSteps
+
+class State(TypedDict):
+    messages: Annotated[list[AnyMessage], add_messages]
+    remaining_steps: RemainingSteps          # managed value, filled by the runtime
+
+def agent(state: State):
+    if state["remaining_steps"] &lt;= 2:        # degrade gracefully instead of crashing
+        return {"messages": [("ai", "Stopping: step budget reached. Partial answer: ...")]}
+    ...
+
+try:
+    app.invoke(inp, {"configurable": {"thread_id": tid}, "recursion_limit": 40})
+except GraphRecursionError:
+    log.warning("agent loop exceeded budget", extra={"thread": tid})
+    # return fallback / escalate to human; state is checkpointed so you can inspect it</code></pre>
+    <div class="callout tip"><span class="label">Tip</span><p>A ReAct loop uses about 2 super-steps per tool round (agent → tools). A limit of 25 therefore allows roughly 12 tool calls. Size the limit from your expected maximum tool rounds, not by trial and error.</p></div>
+
+    <h3>Other LangGraph features worth naming</h3>
+    <div class="grid">
+      <div class="card"><h4>Streaming</h4><p><code>stream_mode</code>: <code>"values"</code> (full state), <code>"updates"</code> (per-node deltas), <code>"messages"</code> (LLM tokens), <code>"custom"</code> (via the stream writer), <code>"debug"</code>. Several modes can be combined.</p></div>
+      <div class="card"><h4>Subgraphs</h4><p>A compiled graph can be used as a node. Shared state keys pass through, or you transform state at the boundary. Use this for modular multi-agent teams.</p></div>
+      <div class="card"><h4>Durable execution</h4><p>Checkpoints let a crashed run resume from the last super-step. Wrap non-deterministic work in <code>@task</code> (Functional API) so it is not repeated on replay.</p></div>
+      <div class="card"><h4>Functional API</h4><p><code>@entrypoint</code> / <code>@task</code> decorators give you checkpointing and HITL without writing an explicit graph.</p></div>
+      <div class="card"><h4>Deployment</h4><p>LangGraph Server / LangGraph Platform (rebranded around <b>LangSmith Deployment</b> in late 2025) provides task queues, persistence and cron. LangGraph Studio is the visual debugger.</p></div>
+      <div class="card"><h4>Node caching and retries</h4><p><code>add_node(..., retry_policy=RetryPolicy(max_attempts=3))</code>, plus node-level cache policies in recent versions.</p></div>
+    </div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"LangGraph is a state machine with a persistence layer. I model state explicitly with reducers, keep routing in conditional edges so it can be audited, and use a Postgres checkpointer keyed by thread_id. That one choice gives me conversation memory, crash recovery, time-travel debugging and human approval gates."</p></div>
+  </section>
+
+  <section>
+    <h2>CrewAI: role-based multi-agent collaboration</h2>
+    <p>CrewAI is a standalone Python framework (no LangChain dependency since early 2025). You describe a <b>team</b>: agents with personas, tasks with expected outputs, and a process that coordinates them. It offers a high level of abstraction and gets you to a working prototype quickly.</p>
+    <dl class="kv">
+      <dt>Agent</dt><dd><code>role</code>, <code>goal</code>, <code>backstory</code>, <code>tools</code>, <code>llm</code>, <code>allow_delegation</code>, <code>max_iter</code> (per-task reasoning cap; default about 20, varies by version), <code>max_rpm</code>, <code>max_execution_time</code>, <code>memory</code>.</dd>
+      <dt>Task</dt><dd><code>description</code>, <code>expected_output</code>, <code>agent</code>, <code>context=[other_tasks]</code>, <code>output_pydantic</code> / <code>output_json</code>, <code>guardrail</code> (validation function with retry), <code>human_input=True</code>, <code>async_execution</code>.</dd>
+      <dt>Crew</dt><dd><code>agents</code>, <code>tasks</code>, <code>process</code>, <code>memory=True</code>, <code>planning=True</code>, <code>manager_llm</code> / <code>manager_agent</code>, <code>verbose</code>. Run with <code>crew.kickoff(inputs={...})</code>.</dd>
+      <dt>Flow</dt><dd>Event-driven orchestration with typed (Pydantic) state: <code>@start()</code>, <code>@listen(step)</code>, <code>@router(step)</code>, <code>or_</code> / <code>and_</code>, plus <code>@persist</code>. Flows can call crews, individual LLM calls or plain code.</dd>
+    </dl>
+<pre><code class="language-python">from crewai import Agent, Task, Crew, Process
+from pydantic import BaseModel
+
+class Brief(BaseModel):
+    title: str
+    bullets: list[str]
+
+researcher = Agent(role="Market Researcher", goal="Find facts on {topic}",
+                   backstory="Ex-analyst, cites sources.", tools=[search_tool],
+                   allow_delegation=False, max_iter=10)
+writer = Agent(role="Writer", goal="Write a crisp brief", backstory="Tech editor.")
+
+research = Task(description="Research {topic}", expected_output="10 sourced facts",
+                agent=researcher)
+write = Task(description="Write a brief", expected_output="Title + 5 bullets",
+             agent=writer, context=[research], output_pydantic=Brief)
+
+crew = Crew(agents=[researcher, writer], tasks=[research, write],
+            process=Process.sequential, memory=True)
+result = crew.kickoff(inputs={"topic": "agentic AI in banking"})
+print(result.pydantic)</code></pre>
+    <h3>Sequential vs hierarchical process</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th></th><th>Sequential</th><th>Hierarchical</th></tr></thead>
+      <tbody>
+        <tr><td>Control</td><td>Tasks run in list order. Each output feeds later tasks as context.</td><td>A <b>manager</b> agent (auto-created from <code>manager_llm</code> or a custom <code>manager_agent</code>) plans, delegates to workers and validates results.</td></tr>
+        <tr><td>Predictability</td><td>High</td><td>Lower: the manager can re-delegate or loop</td></tr>
+        <tr><td>Cost</td><td>Lower</td><td>Higher: extra manager calls</td></tr>
+        <tr><td>Use when</td><td>Pipeline is known (research → write → review)</td><td>Task breakdown is dynamic or work must be routed to specialists</td></tr>
+      </tbody>
+    </table></div>
+    <h3>Crews vs Flows</h3>
+    <p><b>Crews</b> give you autonomy and collaboration. <b>Flows</b> give you precise, deterministic control (branching, state, persistence). The production pattern CrewAI recommends is a <b>Flow as the backbone that calls Crews for the fuzzy steps</b>.</p>
+<pre><code class="language-python">from crewai.flow.flow import Flow, start, listen, router
+from pydantic import BaseModel
+
+class S(BaseModel):
+    ticket: str = ""
+    category: str = ""
+
+class Triage(Flow[S]):
+    @start()
+    def classify(self):
+        self.state.category = classify_llm(self.state.ticket)
+
+    @router(classify)
+    def branch(self):
+        return "billing" if self.state.category == "billing" else "general"
+
+    @listen("billing")
+    def handle_billing(self):
+        return BillingCrew().crew().kickoff(inputs={"t": self.state.ticket})</code></pre>
+    <div class="callout warn"><span class="label">Gotcha</span><p>With <code>allow_delegation=True</code> on several agents, agents can delegate back and forth in a ping-pong loop. Keep delegation on the manager only, set <code>max_iter</code> / <code>max_execution_time</code>, and always write a concrete <code>expected_output</code>. A vague expected output is the main reason crews ramble.</p></div>
+    <p>CrewAI memory (version-dependent): short-term (RAG over the current run), long-term (SQLite, across runs), entity memory, and recently a unified memory API. It uses embeddings, so configure the embedder explicitly if you are not on OpenAI.</p>
+  </section>
+
+  <section>
+    <h2>AutoGen and Microsoft Agent Framework</h2>
+    <p>AutoGen (Microsoft Research) popularised <b>conversational multi-agent</b> systems, where agents talk to each other in a chat until a termination condition is met.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Line</th><th>What it is</th></tr></thead>
+      <tbody>
+        <tr><td><b>AutoGen 0.2</b> (2023–24)</td><td><code>ConversableAgent</code>, <code>AssistantAgent</code>, <code>UserProxyAgent</code> (runs code), <code>GroupChat</code> + <code>GroupChatManager</code>. Synchronous and chat-centric.</td></tr>
+        <tr><td><b>AG2</b></td><td>Community fork (late 2024) by some of the original creators. It keeps the 0.2-style API under the <code>ag2</code> / <code>autogen</code> package names on PyPI.</td></tr>
+        <tr><td><b>AutoGen 0.4+</b> (Jan 2025)</td><td>Ground-up rewrite on an <b>asynchronous, event-driven actor model</b>. Layers: <code>autogen-core</code> (agents as actors exchanging typed messages; local or distributed runtime, cross-language with .NET), <code>autogen-agentchat</code> (high-level <code>AssistantAgent</code>, teams such as <code>RoundRobinGroupChat</code>, <code>SelectorGroupChat</code>, <code>Swarm</code>, <code>MagenticOneGroupChat</code>), <code>autogen-ext</code> (model clients, code executors, MCP tools). Also AutoGen Studio (no-code UI).</td></tr>
+        <tr><td><b>Microsoft Agent Framework</b> (public preview Oct 2025)</td><td>Merges <b>AutoGen's</b> multi-agent abstractions with <b>Semantic Kernel's</b> enterprise features (state, telemetry, connectors) into one SDK for Python and .NET. It adds graph-based <b>Workflows</b>, checkpointing, HITL, and MCP / A2A support. Microsoft positions it as the successor: AutoGen and SK continue in maintenance mode (bug fixes and security patches), and new feature work goes into Agent Framework. Check current GA status before quoting dates.</td></tr>
+      </tbody>
+    </table></div>
+<pre><code class="language-python"># AutoGen 0.4+ AgentChat (async)
+import asyncio
+from autogen_agentchat.agents import AssistantAgent
+from autogen_agentchat.teams import RoundRobinGroupChat
+from autogen_agentchat.conditions import MaxMessageTermination, TextMentionTermination
+from autogen_ext.models.openai import OpenAIChatCompletionClient
+
+async def main():
+    model = OpenAIChatCompletionClient(model="gpt-4.1-mini")
+    writer = AssistantAgent("writer", model_client=model, system_message="Draft answers.")
+    critic = AssistantAgent("critic", model_client=model,
+                            system_message="Review. Reply APPROVE when good.")
+    stop = TextMentionTermination("APPROVE") | MaxMessageTermination(10)  # always combine
+    team = RoundRobinGroupChat([writer, critic], termination_condition=stop)
+    result = await team.run(task="Explain idempotent tools in 3 lines.")
+    print(result.messages[-1].content)
+
+asyncio.run(main())</code></pre>
+    <div class="callout warn"><span class="label">Gotcha</span><p>AutoGen code found online is often 0.2 style (<code>initiate_chat</code>, <code>GroupChatManager</code>) and will not run on 0.4+. Say which version you mean. For new Microsoft-stack projects in 2026, the safe answer is "evaluate Microsoft Agent Framework first."</p></div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"AutoGen 0.4 moved to an actor model: agents are isolated, communicate only through async typed messages, and can be distributed across processes or languages. Microsoft has since consolidated AutoGen and Semantic Kernel into Microsoft Agent Framework, so on Azure I would start there and keep AutoGen for existing research-style group-chat systems."</p></div>
+  </section>
+
+  <section>
+    <h2>LlamaIndex Workflows and agents</h2>
+    <p>LlamaIndex began as a data/RAG framework (loaders, indexes, query engines). Its orchestration layer is <b>Workflows</b>: event-driven, async-first steps connected by <b>typed events</b> instead of explicit edges. The steps a workflow can take follow from which events each <code>@step</code> accepts and emits.</p>
+<pre><code class="language-python">from llama_index.core.workflow import (Workflow, step, Event, StartEvent,
+                                       StopEvent, Context)
+
+class Retrieved(Event):
+    nodes: list
+
+class RAGFlow(Workflow):
+    @step
+    async def retrieve(self, ctx: Context, ev: StartEvent) -&gt; Retrieved:
+        await ctx.store.set("query", ev.query)           # shared per-run state
+        return Retrieved(nodes=await retriever.aretrieve(ev.query))
+
+    @step
+    async def answer(self, ctx: Context, ev: Retrieved) -&gt; StopEvent:
+        q = await ctx.store.get("query")
+        return StopEvent(result=await synth.asynthesize(q, ev.nodes))
+
+result = await RAGFlow(timeout=60).run(query="What is our refund policy?")</code></pre>
+    <ul>
+      <li><b>Agents</b>: <code>FunctionAgent</code> (native tool calling), <code>ReActAgent</code> (prompted ReAct for models without tool calling), <code>CodeActAgent</code>. Tools: <code>FunctionTool</code>, and <code>QueryEngineTool</code>, which turns any index into a tool.</li>
+      <li><b>Multi-agent</b>: <code>AgentWorkflow(agents=[...], root_agent=...)</code> with <code>can_handoff_to=[...]</code> is a swarm/handoff style. You can also use an orchestrator agent that calls sub-agents as tools, or write a custom Workflow.</li>
+      <li>HITL through <code>InputRequiredEvent</code> / <code>HumanResponseEvent</code>. Context can be serialised for pause and resume. A <code>timeout</code> on the Workflow is the loop guard.</li>
+      <li>API naming has changed between versions (for example <code>ctx.set</code> became <code>ctx.store.set</code>, and Workflows was split into its own <code>llama-index-workflows</code> package). Mention the version.</li>
+    </ul>
+    <div class="callout tip"><span class="label">Tip</span><p>Positioning: "LlamaIndex when the agent is mostly about <i>data</i> (many indexes, routers over document sets, LlamaParse ingestion). LangGraph when the hard part is <i>control flow</i> and durable state." The two are often combined, for example LlamaIndex query engines used as tools inside LangGraph nodes.</p></div>
+  </section>
+
+  <section>
+    <h2>NVIDIA NeMo Agent Toolkit (NAT)</h2>
+    <p>An open-source library from NVIDIA (first released as <b>AgentIQ</b>, renamed to NeMo Agent toolkit in 2025; package <code>nvidia-nat</code>, CLI <code>nat</code>). It is <b>framework-agnostic</b>: it does not ask you to rewrite agents. It wraps components from LangChain/LangGraph, LlamaIndex, CrewAI, Semantic Kernel, Agno and others as <b>functions</b> that can be composed, configured and measured together.</p>
+    <div class="grid">
+      <div class="card"><h4>YAML-first config</h4><p>One config file declares <code>llms</code>, <code>embedders</code>, <code>functions</code> (tools / sub-agents) and a <code>workflow</code> (for example <code>_type: react_agent</code> with a tool list). Swapping a model or tool is a config change, not a code change.</p></div>
+      <div class="card"><h4>CLI</h4><p><code>nat run --config_file cfg.yml --input "..."</code>, <code>nat serve</code> (exposes a FastAPI endpoint), <code>nat eval</code> (dataset-based evaluation), plus workflow scaffolding commands.</p></div>
+      <div class="card"><h4>Profiling</h4><p>Captures token usage, latency per step / tool / LLM call, and bottlenecks across a whole multi-framework workflow. Output feeds optimisation work (and NVIDIA's NIM / Dynamo inference tuning).</p></div>
+      <div class="card"><h4>Observability</h4><p>OpenTelemetry-based exporters to tools such as Phoenix, Langfuse, Weave and others. Evaluation hooks for RAG and trajectory metrics.</p></div>
+      <div class="card"><h4>Interop</h4><p>MCP client (consume MCP tools) and MCP server (publish NAT functions as MCP tools). A2A support has been added in later releases.</p></div>
+      <div class="card"><h4>Where it fits</h4><p>Enterprises with several teams on different frameworks that want one place to configure, evaluate and profile. It is not a replacement for LangGraph's state/checkpoint semantics.</p></div>
+    </div>
+<pre><code># config.yml (illustrative; exact _type names depend on installed plugins/version)
+llms:
+  nim_llm:
+    _type: nim
+    model_name: meta/llama-3.1-70b-instruct
+    temperature: 0.0
+functions:
+  web_search:
+    _type: tavily_internet_search
+  current_datetime:
+    _type: current_datetime
+workflow:
+  _type: react_agent
+  tool_names: [web_search, current_datetime]
+  llm_name: nim_llm
+  verbose: true</code></pre>
+    <div class="callout warn"><span class="label">Gotcha</span><p>NAT is changing quickly. Treat plugin names, <code>_type</code> values and feature lists as version-specific. In an interview, describe its <i>role</i> (a framework-agnostic composition, profiling and evaluation layer) rather than quoting exact keys.</p></div>
+  </section>
+
+  <section>
+    <h2>Framework choice: decision table</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Need</th><th>LangGraph</th><th>CrewAI</th><th>AutoGen / MS Agent Framework</th><th>LlamaIndex</th><th>NAT</th></tr></thead>
+      <tbody>
+        <tr><td>Abstraction</td><td>Low-level graph / state machine</td><td>High: roles, tasks, crews (+ Flows)</td><td>Conversations / actors (MAF adds workflows)</td><td>Event-driven steps + data tooling</td><td>Meta-layer over the others</td></tr>
+        <tr><td>Control and determinism</td><td>Highest</td><td>Medium (Flows: high)</td><td>Medium</td><td>High (Workflows)</td><td>Inherits from wrapped framework</td></tr>
+        <tr><td>Persistence / HITL</td><td>First-class (checkpointers, <code>interrupt</code>)</td><td><code>human_input</code>, Flow <code>@persist</code></td><td>Termination / handoff to user; MAF checkpointing</td><td>Context serialisation, HITL events</td><td>Not its focus</td></tr>
+        <tr><td>Time to prototype</td><td>Slower</td><td>Fastest</td><td>Fast for chat-style teams</td><td>Fast for RAG agents</td><td>Fast if it supports your stack</td></tr>
+        <tr><td>Best fit</td><td>Production agents with complex branching, approvals, long-running tasks</td><td>Content and research pipelines, business-process crews</td><td>Research, code-executing agents, Microsoft/.NET and Azure shops</td><td>Knowledge-heavy agents over many data sources</td><td>Multi-framework enterprises that need profiling and evaluation</td></tr>
+        <tr><td>Main risk</td><td>Boilerplate, learning curve</td><td>Opaque prompting, hard to debug loops</td><td>Version churn (0.2 / 0.4 / MAF)</td><td>API churn across versions</td><td>Young, changes quickly</td></tr>
+      </tbody>
+    </table></div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"I choose based on where the difficulty lies. If it is control flow, durability and approvals, I use LangGraph. If it is getting a role-based team working quickly, I use CrewAI, inside a Flow for production. If it is the data layer, I use LlamaIndex. On a Microsoft stack I use Agent Framework. NAT sits on top when several of these must be profiled and evaluated together. Most of the reliability work, such as schemas, limits, evaluations and tracing, is independent of the framework."</p></div>
+  </section>
+
+  <section>
+    <h2>Agent patterns</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Pattern</th><th>Mechanism</th><th>Strength</th><th>Weakness / when not to</th></tr></thead>
+      <tbody>
+        <tr><td><b>ReAct</b></td><td>Interleave Thought → Action (tool) → Observation until done. Today this is usually native tool calling in a loop.</td><td>Adapts step by step, simple</td><td>Myopic, can loop, one LLM call per step (cost and latency)</td></tr>
+        <tr><td><b>Plan-and-execute</b></td><td>Planner LLM writes a multi-step plan. Executor (cheaper model or tools) runs the steps. A re-planner revises it after observations.</td><td>Fewer calls to the large model, plan can be audited and approved, steps can run in parallel (LLMCompiler)</td><td>Plans go stale. Needs re-planning logic.</td></tr>
+        <tr><td><b>Supervisor</b> (hub-and-spoke)</td><td>A central LLM routes each turn to a specialist agent and collects the results. Specialists can be graphs or tools (<code>langgraph-supervisor</code>).</td><td>Clear control, easy to add guardrails at the hub</td><td>The supervisor is a bottleneck that costs extra tokens per hop and can mis-route.</td></tr>
+        <tr><td><b>Hierarchical</b></td><td>Supervisors of supervisors (teams as subgraphs)</td><td>Scales to many tools by giving each team a small tool set</td><td>Latency, harder debugging</td></tr>
+        <tr><td><b>Swarm / handoff</b></td><td>Peer agents transfer control directly using handoff tools (<code>Command(goto=..., graph=Command.PARENT)</code>, <code>langgraph-swarm</code>, OpenAI Agents SDK handoffs, AutoGen <code>Swarm</code>). The active agent is remembered.</td><td>No central bottleneck. The user talks directly to the specialist.</td><td>Harder to enforce global policy; risk of handoff ping-pong</td></tr>
+        <tr><td><b>Map-reduce / parallel</b></td><td>Fan out with <code>Send</code> or parallel branches, then reduce with a reducer</td><td>Throughput (for example summarising N documents)</td><td>Rate limits, cost spikes</td></tr>
+        <tr><td><b>Reflection / evaluator-optimizer</b></td><td>Generator → critic (LLM or tests) → revise, up to K rounds</td><td>Quality on code and writing</td><td>Two to three times the cost. A critic using the same model shares its blind spots.</td></tr>
+      </tbody>
+    </table></div>
+    <div class="flow">Supervisor:   user ─► [supervisor] ─► research_agent ─┐
+                     ▲   └──────► math_agent ─────┤
+                     └────────────────────────────┘ (results back to hub)
+
+Swarm:        user ─► triage ──handoff──► billing ──handoff──► refunds ─► user
+                       (active_agent stored in state; next user turn goes to refunds)</div>
+    <div class="callout tip"><span class="label">Tip</span><p>Tool count matters. Tool-selection accuracy drops as the number of tools grows, commonly noticed somewhere past 10–20 tools depending on the model. Fix this by splitting tools across specialist agents, retrieving tools dynamically (embedding search over tool descriptions), or writing better tool names and docstrings.</p></div>
+  </section>
+
+  <section>
+    <h2>Tool / function calling</h2>
+    <p>Mechanism: you send JSON-Schema tool definitions (name, description, parameters). The model returns structured <code>tool_calls</code> (id, name, JSON arguments) instead of text. <b>Your code executes them</b> and sends back tool-result messages that reference the call id. Then you loop. The model never runs anything itself (except provider-hosted tools such as web search or code interpreter).</p>
+    <ul>
+      <li><b>tool_choice</b>: <code>auto</code> (model decides), <code>required</code> / <code>any</code> (must call some tool), a specific named tool (forces that tool, which is also a cheap way to get structured output), <code>none</code>.</li>
+      <li><b>Parallel tool calls</b>: models can emit several calls in one turn. Run them concurrently (<code>asyncio.gather</code>) and return <i>all</i> results before calling the model again. Disable parallel calls when the calls depend on each other.</li>
+      <li><b>Strict mode</b> (OpenAI <code>"strict": true</code>; similar features from other providers): arguments are guaranteed to match the schema through constrained decoding. Requirements: <code>additionalProperties: false</code>, all fields listed as required (express optional fields as <code>["string","null"]</code>), and only a subset of JSON Schema is supported.</li>
+      <li><b>Tool design</b>: few tools with clear names, rich docstrings with examples, small typed arguments (enums over free text), informative error strings returned to the model (not raised), pagination and truncated outputs.</li>
+    </ul>
+    <h3>Instructor / Pydantic: validated structured output and tool arguments</h3>
+<pre><code class="language-python">import instructor
+from pydantic import BaseModel, Field, field_validator
+from typing import Literal
+
+class RefundCall(BaseModel):
+    """Issue a refund for an order."""
+    order_id: str = Field(pattern=r"^ORD-\d{6}$")
+    amount: float = Field(gt=0, le=500)            # business rule in the schema
+    reason: Literal["damaged", "late", "other"]
+
+    @field_validator("order_id")
+    @classmethod
+    def exists(cls, v: str) -&gt; str:
+        if not order_db.exists(v):
+            raise ValueError(f"order {v} not found; ask the user to confirm the id")
+        return v
+
+client = instructor.from_provider("openai/gpt-4.1-mini")   # or instructor.from_openai(OpenAI())
+call = client.chat.completions.create(
+    response_model=RefundCall,
+    max_retries=3,          # on ValidationError, errors are fed back to the model and it retries
+    messages=[{"role": "user", "content": "Refund ORD-123456, arrived broken, $40"}],
+)
+execute_refund(**call.model_dump())</code></pre>
+    <p>Instructor patches the client. It turns the Pydantic model into a tool / JSON schema (mode <code>TOOLS</code>, <code>JSON</code>, <code>JSON_SCHEMA</code> etc.), parses the response, validates it, and on failure <b>re-asks with the validation error</b>. It also supports <code>Iterable[Model]</code>, <code>Partial[Model]</code> streaming, and many providers. Equivalents: OpenAI SDK <code>client.chat.completions.parse(response_format=Model)</code> / Responses API <code>text_format</code>, LangChain <code>llm.with_structured_output(Model)</code>, PydanticAI <code>output_type</code>.</p>
+
+    <h3>Structured output enforcement: the three levels</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Level</th><th>How</th><th>Guarantee</th></tr></thead>
+      <tbody>
+        <tr><td>Prompting</td><td>"Reply in JSON like ..." plus few-shot examples, then parse</td><td>None. Fails a few percent of the time (fences, trailing text, truncation).</td></tr>
+        <tr><td>Validate and retry</td><td>Pydantic / Instructor, re-asking with the error</td><td>Semantic checks possible. Costs extra calls. Still probabilistic.</td></tr>
+        <tr><td>Constrained decoding</td><td>Mask logits at each step so that only tokens valid under a grammar or JSON-schema FSM can be sampled: provider strict mode / structured outputs, or self-hosted with <b>Outlines</b>, <b>XGrammar</b>, <b>llguidance</b>, <b>vLLM</b> structured outputs (<code>guided_json</code> / <code>guided_choice</code> / regex), llama.cpp GBNF</td><td><b>Syntactic validity guaranteed</b> (unless output is cut off by max_tokens). Says nothing about whether the values are correct.</td></tr>
+      </tbody>
+    </table></div>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Constrained decoding guarantees the <i>shape</i>, not the <i>truth</i>. The model can still produce a valid but wrong <code>order_id</code>. Forcing JSON too early can also hurt reasoning quality. Let the model reason in a free-text field first (for example <code>reasoning: str</code> placed <b>before</b> <code>answer</code>, since fields are generated in order), or reason in one call and format in a second. Always set <code>max_tokens</code> high enough, because truncated JSON is the most common failure that remains under strict mode.</p></div>
+  </section>
+
+  <section>
+    <h2>Agent control and reliability</h2>
+    <h3>Cycle detection and loop prevention</h3>
+    <p>Agent graphs are <b>meant</b> to contain cycles (agent ↔ tools), so "cycle detection" here means detecting <b>unproductive</b> loops at runtime. Static DAG cycle checks do not help.</p>
+    <ul>
+      <li><b>Hard caps</b>: LangGraph <code>recursion_limit</code> (super-steps), CrewAI <code>max_iter</code> / <code>max_execution_time</code>, AutoGen <code>MaxMessageTermination</code> / <code>TimeoutTermination</code>, LlamaIndex Workflow <code>timeout</code>, OpenAI Agents SDK <code>max_turns</code>.</li>
+      <li><b>Soft budgets in state</b>: a counter per node, a token or dollar budget, <code>RemainingSteps</code>. When the budget runs out, route to a "summarise and stop" node instead of failing.</li>
+      <li><b>Repetition detection</b>: hash <code>(tool_name, normalized_args)</code>. If the same call repeats N times, or the same tool fails twice, inject a corrective message ("you already tried X; result was Y") or escalate.</li>
+      <li><b>No-progress detection</b>: the state diff between iterations is empty, or a judge or heuristic scores "closer to goal?" as no.</li>
+      <li><b>Handoff ping-pong</b>: limit transfers per turn and forbid A→B→A within K steps.</li>
+      <li><b>Wall-clock timeouts</b> per tool and per run, plus circuit breakers on flaky downstream APIs.</li>
+    </ul>
+<pre><code class="language-python">import hashlib, json
+from collections import Counter
+
+def loop_guard(state: State) -&gt; Literal["agent", "escalate"]:
+    calls = [(tc["name"], json.dumps(tc["args"], sort_keys=True))
+             for m in state["messages"] if getattr(m, "tool_calls", None)
+             for tc in m.tool_calls]
+    counts = Counter(hashlib.md5(f"{n}:{a}".encode()).hexdigest() for n, a in calls)
+    if counts and max(counts.values()) &gt;= 3:
+        return "escalate"            # same tool+args 3x: stuck
+    if state["cost_usd"] &gt; 0.50:
+        return "escalate"            # budget guard
+    return "agent"</code></pre>
+
+    <h3>Human-in-the-loop approval gates</h3>
+    <ul>
+      <li>Classify tools by <b>risk</b>: read-only (auto), reversible writes (auto plus audit log), irreversible or external effects such as payments, emails, deletes or prod changes (require <b>approval</b>).</li>
+      <li>Approval payload should show: the exact tool and arguments, the agent's reasoning or summary, the diff or impact, and options to approve / edit / reject / respond with feedback.</li>
+      <li>The paused state must be <b>durable</b> (Postgres checkpointer) because approvals can take hours. Resume on the same <code>thread_id</code>. Record who approved what.</li>
+      <li>Avoid approval fatigue. Gate on risk and confidence thresholds, not on every step, or reviewers start approving without reading.</li>
+      <li>Framework equivalents: LangGraph <code>interrupt</code> / LangChain <code>HumanInTheLoopMiddleware</code>; CrewAI <code>human_input=True</code> on Task; AutoGen <code>UserProxyAgent</code> / <code>HandoffTermination</code> to the user; LlamaIndex <code>InputRequiredEvent</code>; OpenAI Agents SDK tool approval.</li>
+    </ul>
+    <h3>Other production reliability practices</h3>
+    <div class="grid">
+      <div class="card"><h4>Idempotent tools</h4><p>Replays (resume, retry, crash recovery) re-run nodes. Use idempotency keys derived from <code>thread_id</code> + step for side-effecting calls.</p></div>
+      <div class="card"><h4>Least privilege</h4><p>Scoped credentials per tool, user-delegated auth (OAuth on-behalf-of), allow-lists for SQL, shell and URLs, and sandboxed code execution.</p></div>
+      <div class="card"><h4>Prompt injection</h4><p>Treat tool output and retrieved text as untrusted data. Separate instructions from data, run output guardrails, apply the "rule of two" (untrusted input + sensitive data + external action should never all happen without a human).</p></div>
+      <div class="card"><h4>Tracing and evaluation</h4><p>Trace every step (LangSmith, Langfuse, Phoenix, OpenTelemetry GenAI conventions). Evaluate final answers <i>and</i> trajectories (right tools, right order, step count) on a golden set in CI.</p></div>
+      <div class="card"><h4>Model fallbacks</h4><p>Retry with backoff on 429 / 5xx, fall back to another provider, and pin model versions. Re-run evaluations when a model changes.</p></div>
+      <div class="card"><h4>Deterministic shell</h4><p>Validation, authorisation and business rules live in code around the LLM, not in the prompt.</p></div>
+    </div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"I treat the LLM as an untrusted planner inside a deterministic shell. Tool arguments are schema-validated, side effects are idempotent and permission-scoped, loops have step, time and cost budgets with graceful exits, and anything irreversible goes through a durable human approval gate with an audit trail."</p></div>
+  </section>
+
+  <section>
+    <h2>Memory and context management</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Type</th><th>Scope</th><th>Holds</th><th>LangGraph mechanism</th></tr></thead>
+      <tbody>
+        <tr><td><b>Short-term</b> (working / conversational)</td><td>One thread / session</td><td>Messages, scratchpad, intermediate tool results, plan</td><td>Graph state + <b>checkpointer</b> keyed by <code>thread_id</code></td></tr>
+        <tr><td><b>Long-term semantic</b></td><td>Across threads, per user / org</td><td>Facts and preferences ("user prefers EUR", profile)</td><td><b>Store</b>: profile document or collection of facts</td></tr>
+        <tr><td><b>Long-term episodic</b></td><td>Across threads</td><td>Past experiences: "last time we solved X like this", successful trajectories used as few-shot examples</td><td>Store with semantic search over episodes</td></tr>
+        <tr><td><b>Procedural</b></td><td>Agent-wide</td><td>How to behave: system prompt or rules refined from feedback</td><td>Store entry the prompt is loaded from (LangMem prompt optimisation)</td></tr>
+      </tbody>
+    </table></div>
+    <h3>Long-term memory with the LangGraph Store</h3>
+<pre><code class="language-python">from langgraph.store.memory import InMemoryStore      # prod: PostgresStore (+ pgvector)
+from langgraph.store.base import BaseStore
+from langchain.embeddings import init_embeddings
+
+store = InMemoryStore(index={"embed": init_embeddings("openai:text-embedding-3-small"),
+                             "dims": 1536})
+
+def agent(state: State, config, *, store: BaseStore):
+    uid = config["configurable"]["user_id"]
+    ns = ("memories", uid)                                   # namespace tuple
+    hits = store.search(ns, query=state["messages"][-1].content, limit=5)
+    facts = "\n".join(h.value["text"] for h in hits)
+    resp = llm.invoke([("system", f"Known about user:\n{facts}"), *state["messages"]])
+    return {"messages": [resp]}
+
+def save_memory(state: State, config, *, store: BaseStore):
+    uid = config["configurable"]["user_id"]
+    store.put(("memories", uid), key=str(uuid4()), value={"text": extract_fact(state)})
+
+app = g.compile(checkpointer=cp, store=store)   # short-term + long-term together</code></pre>
+    <ul>
+      <li><b>When to write memory</b>: "hot path" (the agent calls a save-memory tool during the conversation; immediate but adds latency and tokens) or <b>background</b> (an async job after the conversation extracts and consolidates; better quality, slight delay). LangMem provides both styles.</li>
+      <li><b>Memory hygiene</b>: deduplicate and merge facts, resolve contradictions (newest wins, or keep versions), TTLs, PII redaction, and per-user isolation through namespaces (a multi-tenant security issue).</li>
+      <li>Other tools: Mem0, Zep (temporal knowledge graph), Letta (MemGPT-style self-editing memory tiers), CrewAI built-in memory.</li>
+    </ul>
+    <h3>Context-window management</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Technique</th><th>How</th><th>Trade-off</th></tr></thead>
+      <tbody>
+        <tr><td>Sliding window (trim)</td><td>Keep the system prompt + last N messages or tokens (<code>trim_messages(strategy="last", max_tokens=..., start_on="human", include_system=True)</code>)</td><td>Cheap. Forgets early facts.</td></tr>
+        <tr><td>Summarisation</td><td>When over a threshold, an LLM summarises older turns into a running summary. Delete them with <code>RemoveMessage(id=...)</code> and keep the summary plus recent turns (<code>SummarizationMiddleware</code> in LangChain 1.0)</td><td>Keeps the gist. Extra LLM call, loses detail, summary drift.</td></tr>
+        <tr><td>Tool-output control</td><td>Truncate, paginate, or summarise large tool results. Store the full payload outside state and pass a reference.</td><td>The biggest gain in practice, since tool outputs usually take up most of the context</td></tr>
+        <tr><td>Retrieval over history</td><td>Embed past turns and retrieve the relevant ones (memory as RAG)</td><td>Scales well. Retrieval can miss.</td></tr>
+        <tr><td>Context isolation</td><td>Sub-agents work in their own context and return only a condensed result to the parent</td><td>Main reason multi-agent setups help on long tasks</td></tr>
+        <tr><td>Scratchpad / file offload</td><td>Agent writes notes, plans or todo lists to a file or store and re-reads them when needed</td><td>Used by long-horizon "deep agents"</td></tr>
+        <tr><td>Prompt caching</td><td>Stable prefix first (system + tools), changing content last</td><td>Cuts cost and TTFT. Does not raise the size limit.</td></tr>
+      </tbody>
+    </table></div>
+<pre><code class="language-python">from langchain_core.messages import trim_messages, RemoveMessage
+
+def pre_model(state: State):
+    msgs = trim_messages(state["messages"], strategy="last", max_tokens=6000,
+                         token_counter=llm, start_on="human", include_system=True,
+                         allow_partial=False)
+    return {"llm_input": msgs}             # send trimmed view; keep full history in state
+
+def summarize(state: State):
+    if len(state["messages"]) &lt; 30:
+        return {}
+    old, keep = state["messages"][:-10], state["messages"][-10:]
+    summary = llm.invoke([("system", "Update the running summary."),
+                          ("user", f"{state.get('summary','')}\n\nNew:\n{old}")]).content
+    return {"summary": summary,
+            "messages": [RemoveMessage(id=m.id) for m in old]}   # add_messages deletes</code></pre>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Never split an AI message containing <code>tool_calls</code> from its <code>ToolMessage</code> results when trimming. Providers reject orphaned tool results or unanswered tool calls with a 400 error. Also keep the window starting on a human message. Large windows are not a fix either: quality degrades well before the limit ("lost in the middle", context rot), and cost and latency grow with every token on every turn.</p></div>
+    <div class="callout tip"><span class="label">Tip</span><p>Overflow prevention: count tokens <i>before</i> each call (provider tokenizer or count-tokens endpoint), reserve output tokens (context = input + max_output), apply thresholds (for example summarise at 70–80% of the budget), and handle the context-length error by compressing and retrying rather than crashing.</p></div>
+  </section>
+
+  <section>
+    <h2>Protocols: MCP and A2A</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th></th><th>MCP (Model Context Protocol)</th><th>A2A (Agent2Agent)</th></tr></thead>
+      <tbody>
+        <tr><td>Origin</td><td>Anthropic, Nov 2024. Donated to the Linux Foundation's Agentic AI Foundation (Dec 2025).</td><td>Google, Apr 2025. Donated to the Linux Foundation (Jun 2025).</td></tr>
+        <tr><td>Connects</td><td>Agent/host ↔ <b>tools, resources, prompts</b> (vertical)</td><td>Agent ↔ <b>agent</b>, possibly built by different vendors or frameworks (horizontal)</td></tr>
+        <tr><td>Wire</td><td>JSON-RPC 2.0. Transports: <b>stdio</b> (local) and <b>Streamable HTTP</b> (remote; replaced HTTP+SSE in the 2025-03-26 spec). OAuth 2.1-based auth for remote servers.</td><td>JSON-RPC over HTTP(S), SSE streaming, push notifications (webhooks). gRPC added in later versions.</td></tr>
+        <tr><td>Key concepts</td><td>Host → client (1:1) → server. Server primitives: <b>tools</b>, <b>resources</b>, <b>prompts</b>. Client features: sampling, roots, elicitation.</td><td><b>Agent Card</b> (JSON at a well-known URL: skills, endpoint, auth), <b>Task</b> with lifecycle (submitted / working / input-required / completed / failed), <b>Messages</b> with <b>Parts</b>, <b>Artifacts</b> as outputs. Agents stay opaque to each other.</td></tr>
+        <tr><td>Use</td><td>Expose internal APIs and data once, then any MCP-capable agent can use them</td><td>Delegate to a partner's or another team's agent without sharing internals</td></tr>
+      </tbody>
+    </table></div>
+    <div class="callout warn"><span class="label">Gotcha</span><p>MCP security: tool descriptions and outputs are an injection surface (tool poisoning, "rug-pull" description changes). Other risks are confused-deputy token passthrough and over-broad local servers. Pin and review servers, use per-user scoped OAuth, run local servers sandboxed, and keep an allow-list of tools per agent.</p></div>
+  </section>
+
+  <section>
+    <h2>Interview Q&amp;A</h2>
+    <details class="qa"><summary>What is the difference between an agent and a workflow, and how do you decide? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>In a workflow, code fixes the control flow and the LLM fills in steps. In an agent, the LLM decides which actions to take and when to stop. Workflows are cheaper, predictable and easy to test. Agents handle open-ended inputs where you cannot list the paths in advance. I start with a workflow, add routing for the variable parts, and allow a loop only where the number or order of steps truly depends on the input. Even then, the loop has budgets and guardrails.</p></div>
+    </details>
+    <details class="qa"><summary>Explain LangGraph's StateGraph, reducers and super-steps. <span class="tag">Basics</span></summary>
+      <div class="answer"><p>You define a state schema, add nodes (functions returning partial state updates) and edges. Execution runs in super-steps: all nodes triggered in a step run, possibly in parallel, and their updates are merged by each key's reducer. A key without a reducer is overwritten. <code>add_messages</code> appends and updates by id. <code>operator.add</code> concatenates. Reducers are what make parallel branches safe: two branches writing to a list key without a reducer raises an <code>InvalidUpdateError</code>. After each super-step the checkpointer saves a snapshot.</p></div>
+    </details>
+    <details class="qa"><summary>How do conditional edges differ from returning Command(goto=...)? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>A conditional edge is a separate routing function evaluated after a node. The routing logic is visible in the graph definition and the node stays pure. <code>Command</code> lets the node itself update state <i>and</i> choose the next node in one return, which suits handoffs where the decision and the payload belong together. <code>Command(graph=Command.PARENT)</code> can also jump to a node in the parent graph from inside a subgraph, which is how multi-agent handoffs are built. Annotate the return type, for example <code>Command[Literal["a","b"]]</code>, so the graph can be rendered.</p></div>
+    </details>
+    <details class="qa"><summary>What does a checkpointer give you, and which do you use in production? <span class="tag">Basics</span></summary>
+      <div class="answer"><ul><li>Per-thread conversation memory: state persists between invocations with the same <code>thread_id</code>.</li><li>HITL: interrupts need saved state to pause and resume.</li><li>Fault tolerance: resume from the last successful super-step. Pending writes from nodes that succeeded in a failing step are kept.</li><li>Time travel: <code>get_state_history</code>, replay or fork from an earlier checkpoint.</li></ul><p>In production I use <code>PostgresSaver</code> / <code>AsyncPostgresSaver</code> (with <code>.setup()</code> in migrations) and a retention policy. <code>InMemorySaver</code> is only for tests because it is per-process and lost on restart.</p></div>
+    </details>
+    <details class="qa"><summary>Walk me through implementing an approval gate before a payment tool in LangGraph. <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>Put the payment in its own node, preceded by an <code>approve</code> node that calls <code>interrupt({...tool, args, summary...})</code>. Compile with a Postgres checkpointer. The API returns the interrupt payload to the UI with the <code>thread_id</code>, and the run is now parked durably. The reviewer's decision calls <code>invoke(Command(resume={"approved":..., "edited_args":...}), cfg)</code>. The approve node re-runs, gets the value, and routes with <code>Command(goto=...)</code> to <code>pay</code> or <code>reject</code>. Side effects come strictly after the interrupt and use an idempotency key. I log approver identity and arguments, apply risk thresholds so small amounts auto-approve, and add a timeout or escalation for pending approvals. LangChain 1.0's <code>HumanInTheLoopMiddleware</code> does the same at the tool level for <code>create_agent</code>.</p></div>
+    </details>
+    <details class="qa"><summary>Your agent loops forever in production. What do you do? <span class="tag senior">Scenario</span></summary>
+      <div class="answer"><ol><li><b>Contain</b>: confirm <code>recursion_limit</code> / max-turns and per-run cost and time caps exist. Catch <code>GraphRecursionError</code> and return a graceful fallback or hand off to a human.</li><li><b>Diagnose from traces</b>: is it the same tool with the same arguments (tool error not understood), alternating handoffs (A↔B ping-pong), or a router that never picks END?</li><li><b>Fix the cause</b>: return clear, actionable tool errors. Improve tool descriptions. Add a repeated-call detector that injects "you already tried X". Tighten the stop condition, for example use structured output with an explicit <code>done</code> field. Use <code>RemainingSteps</code> to wrap up early.</li><li><b>Prevent</b>: add the failing trajectory to the evaluation set, alert on step-count percentiles (p95) and cost per run.</li></ol></div>
+    </details>
+    <details class="qa"><summary>What exactly does recursion_limit count, and what is a sensible value? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>It counts super-steps in one invocation, not LLM calls or messages, and it resets on each new invoke on the thread. It is set per run in config (<code>{"recursion_limit": N}</code>). The long-standing default is 25. Exceeding it raises <code>GraphRecursionError</code>. A ReAct loop spends about 2 steps per tool round, so allow roughly 2 × max_tool_rounds + overhead. Subgraph steps count within their own execution. I prefer a slightly generous hard limit plus a soft budget in state (<code>RemainingSteps</code> or a counter) so the agent can finish gracefully before hitting the hard error.</p></div>
+    </details>
+    <details class="qa"><summary>How do you guarantee an LLM returns valid JSON matching a schema? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>In order of strength: (1) use provider structured outputs / strict tool schemas, which apply constrained decoding and guarantee schema-valid syntax within the supported JSON-Schema subset. (2) Self-hosted, use vLLM structured outputs, Outlines or XGrammar to mask invalid tokens. (3) Always validate with Pydantic as well, for business rules such as ranges, existence checks and cross-field logic, and retry with the error message (Instructor does this with <code>max_retries</code>). Remaining failures: truncation from a low <code>max_tokens</code>, refusals, and valid-but-wrong values. Constrained decoding cannot fix those, so semantic validation and evaluations are still required.</p></div>
+    </details>
+    <details class="qa"><summary>How does constrained decoding work under the hood, and what are its costs? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>The JSON schema (or regex / CFG) is compiled into a finite-state machine or pushdown automaton. At each decoding step, the engine computes which vocabulary tokens keep the output a valid prefix and sets the logits of the rest to −∞ before sampling. Costs: schema compilation time (cached), per-token mask computation (XGrammar and llguidance made this nearly free), restricted JSON-Schema features, and possible quality loss if the format forces an answer before reasoning or tokenisation boundaries are awkward. Mitigate by putting a reasoning field first or doing a separate formatting pass.</p></div>
+    </details>
+    <details class="qa"><summary>Instructor vs native structured outputs vs with_structured_output: which and why? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>Native structured outputs (<code>.parse(response_format=Model)</code>) give the strongest syntactic guarantee but are provider-specific and limited to a schema subset. LangChain <code>with_structured_output</code> is a convenient provider-agnostic wrapper inside a LangChain/LangGraph stack. Instructor is a thin layer across many providers, and its main value is the <b>validate → re-ask</b> loop driven by Pydantic validators, plus streaming partials and lists. In practice I combine them: strict mode where available (Instructor can use it through its modes) and Pydantic validators for business rules.</p></div>
+    </details>
+    <details class="qa"><summary>CrewAI sequential vs hierarchical process: when would you use each, and what can go wrong? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>Sequential runs tasks in a fixed order and passes outputs as context. It is cheap and predictable, which suits known pipelines. Hierarchical adds a manager LLM (<code>manager_llm</code> or a custom <code>manager_agent</code>) that plans, delegates to workers and reviews. It suits dynamic task breakdown, but costs more and is less predictable. Failure modes: the manager re-delegates in loops, workers get vague instructions, delegation ping-pong. Mitigate with concrete <code>expected_output</code>, <code>max_iter</code>, delegation limited to the manager, and task guardrails. For production branching and state, wrap crews in a CrewAI Flow.</p></div>
+    </details>
+    <details class="qa"><summary>What changed in AutoGen 0.4, and how does it relate to Microsoft Agent Framework? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>0.4 (Jan 2025) was a rewrite from the synchronous, chat-centric 0.2 design to an asynchronous, event-driven <b>actor model</b>. Agents are actors that exchange typed messages through a runtime, which can be local or distributed, and cross-language with .NET. It has layered packages: <code>autogen-core</code>, <code>autogen-agentchat</code> (teams such as RoundRobin, Selector, Swarm, MagenticOne, plus composable termination conditions) and <code>autogen-ext</code>. The 0.2 API lives on in the community fork AG2. In Oct 2025 Microsoft announced <b>Microsoft Agent Framework</b>, combining AutoGen's multi-agent patterns with Semantic Kernel's enterprise features and adding graph workflows, checkpointing and MCP/A2A. AutoGen and SK are now effectively in maintenance mode. I would confirm the current GA status, but for new Azure work I would start with Agent Framework.</p></div>
+    </details>
+    <details class="qa"><summary>Where does NVIDIA NeMo Agent Toolkit fit if you already use LangGraph? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>NAT is not a competing orchestrator. It is a framework-agnostic layer. You register existing components (a LangGraph agent, a LlamaIndex retriever, a CrewAI crew) as NAT functions, compose them in a YAML config, and get uniform profiling (tokens and latency per step), evaluation (<code>nat eval</code>), OpenTelemetry-based observability, serving (<code>nat serve</code>) and MCP interop. It pays off in organisations where several teams use different frameworks and you want one configuration, measurement and optimisation surface, especially on NVIDIA NIM infrastructure. LangGraph still owns state, checkpoints and HITL inside its component.</p></div>
+    </details>
+    <details class="qa"><summary>Supervisor vs swarm (handoff) architectures: trade-offs? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>Supervisor: a central router sees every turn, which makes global policy, logging and guardrails easy. The cost is an extra LLM hop per turn, a single bottleneck, and routing errors that spread. Swarm: agents hand off directly through handoff tools and the active agent is remembered across turns. This means fewer tokens and lower latency, and the user talks to the specialist. The cost is decentralised control, harder enforcement of global rules, and risk of handoff loops. Benchmarks (for example LangChain's tau-bench study) found swarm slightly better on tokens and accuracy than a naive supervisor, mostly because of the "telephone game" where the supervisor re-paraphrases sub-agent answers. Forwarding sub-agent output verbatim narrows the gap. For regulated flows I prefer a supervisor or an explicit graph.</p></div>
+    </details>
+    <details class="qa"><summary>ReAct vs plan-and-execute? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>ReAct decides one step at a time from observations. It adapts well but is myopic, needs one large-model call per step, and can wander. Plan-and-execute has a strong model produce an explicit multi-step plan, then cheaper executors run the steps (possibly in parallel, as in LLMCompiler), with re-planning on deviation. It is cheaper per task, the plan can be shown to a human for approval, and it is better for long tasks. It is weaker when the environment is highly dynamic. A common hybrid: plan at the top level and use ReAct inside each step.</p></div>
+    </details>
+    <details class="qa"><summary>Short-term vs long-term memory: how do you implement each in LangGraph? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>Short-term is the thread's state (messages, scratchpad), persisted by the checkpointer under a <code>thread_id</code>. Long-term is the <code>Store</code>: a cross-thread, namespaced key-value store (for example <code>("memories", user_id)</code>) with optional embedding search. It is injected into nodes as <code>store</code> and passed at compile time. Production uses <code>PostgresStore</code> with pgvector. Long-term content splits into semantic (facts and profile), episodic (past interactions and successful trajectories as few-shot examples) and procedural (evolving instructions). Writes happen in the hot path through a memory tool or in a background consolidation job.</p></div>
+    </details>
+    <details class="qa"><summary>A long support conversation starts hitting context-length errors. Design the fix. <span class="tag senior">Scenario</span></summary>
+      <div class="answer"><ul><li>Measure first: usually tool outputs (JSON blobs, documents) take most of the tokens, not chat turns. Truncate or summarise tool outputs and keep full payloads out of state.</li><li>Feed the model a trimmed view (token-based <code>trim_messages</code>, system prompt kept, starting on a human turn, tool pairs intact) while the full history stays in the checkpoint.</li><li>Keep a running summary: at about 75% of the budget, summarise older turns and remove them with <code>RemoveMessage</code>.</li><li>Move durable facts (order id, user preferences) into structured state fields or the Store so they survive trimming.</li><li>Count tokens before every call, reserve output tokens, and on a context error compress and retry once.</li><li>Use prompt caching for the stable prefix to control cost.</li></ul></div>
+    </details>
+    <details class="qa"><summary>How do you avoid memory leaking across users or poisoning? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>Namespace every memory by tenant and user, and derive the namespace server-side from the authenticated identity, never from model output. Writes go through a validated memory schema with PII redaction. Memories have provenance and timestamps so contradictions can be resolved and data can be deleted for GDPR right-to-erasure. Treat memories derived from untrusted content as untrusted (prompt-injection persistence is a real attack). Apply TTLs and periodic consolidation, and allow users to view and delete their memories.</p></div>
+    </details>
+    <details class="qa"><summary>How do you test and evaluate an agent? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>Three layers. (1) Unit: tools tested deterministically, and graph routing tested with mocked or fake LLMs. (2) Component: each node's prompt evaluated on a dataset. (3) End-to-end: a golden task set scored on final-answer correctness (LLM-as-judge plus rubric or exact checks) <i>and</i> trajectory metrics: right tools, argument validity, step count, cost, latency, policy violations. Run this in CI on every prompt or model change, use pass@k or repeated runs to measure variance, and feed production traces (LangSmith, Langfuse, Phoenix) back into the dataset. Red-team for injection and unsafe actions.</p></div>
+    </details>
+    <details class="qa"><summary>MCP vs A2A: what problem does each solve? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>MCP standardises how an agent or host connects to tools, resources and prompts (JSON-RPC over stdio or Streamable HTTP), which removes the N×M integration problem between apps and tools. A2A standardises how independent, opaque agents discover each other (Agent Cards), delegate work (Tasks with a lifecycle), exchange messages and parts, and return artifacts, including long-running and streaming work. A typical architecture uses MCP inside each agent for its tools and A2A between agents owned by different teams or vendors. Both are now under Linux Foundation governance.</p></div>
+    </details>
+    <details class="qa"><summary>When is multi-agent the wrong choice? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>When a single agent with good tools fits in context. When subtasks are tightly coupled and need shared, consistent decisions (for example coding the same file, where parallel agents conflict). When latency or cost budgets are tight, since multi-agent systems commonly use several times the tokens of a single agent. When you cannot yet evaluate a single agent reliably. Multi-agent pays off for breadth-first parallel research, context isolation on long tasks, separation of permissions or tool sets, and organisational boundaries.</p></div>
+    </details>
+    <details class="qa"><summary>How do you design tools so agents use them reliably? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>Few tools, each with one clear purpose, named in verb_noun form, with docstrings that say when to use and when not to use them, plus an example. Typed and constrained arguments (enums, patterns, strict schemas). Return concise, relevant data with pagination and truncation, and stable ids the model can reuse. Return actionable error messages ("date must be YYYY-MM-DD; you sent 12/05") instead of stack traces. Make tools idempotent, time-limited and permission-scoped. Above roughly 10–20 tools, split them across agents or retrieve them dynamically.</p></div>
+    </details>
+  </section>
+
+  <section>
+    <h2>Last-minute cheat sheet</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Item</th><th>Remember</th></tr></thead>
+      <tbody>
+        <tr><td>LangGraph build</td><td><code>StateGraph(State)</code> → <code>add_node</code> / <code>add_edge(START, ...)</code> / <code>add_conditional_edges</code> → <code>compile(checkpointer=, store=)</code></td></tr>
+        <tr><td>Reducers</td><td><code>Annotated[list, add_messages]</code>, <code>Annotated[list, operator.add]</code>. No reducer means overwrite. <code>RemoveMessage(id)</code> deletes.</td></tr>
+        <tr><td>Run config</td><td><code>{"configurable": {"thread_id": ...}, "recursion_limit": 25}</code></td></tr>
+        <tr><td>recursion_limit</td><td>Counts super-steps. Default 25 (long-standing; check version). Raises <code>langgraph.errors.GraphRecursionError</code>. About 2 steps per ReAct tool round. Soft guard: <code>RemainingSteps</code>.</td></tr>
+        <tr><td>Checkpointers</td><td><code>InMemorySaver</code> (= <code>MemorySaver</code>), <code>SqliteSaver</code>, <code>PostgresSaver</code> / <code>AsyncPostgresSaver</code> + <code>.setup()</code></td></tr>
+        <tr><td>HITL</td><td><code>interrupt(payload)</code> → <code>__interrupt__</code> in result → <code>invoke(Command(resume=v), same cfg)</code>. Node re-runs from the top. Needs a checkpointer.</td></tr>
+        <tr><td>Command / Send</td><td><code>Command(update=, goto=, graph=Command.PARENT)</code> for handoffs. <code>Send(node, state)</code> for map-reduce.</td></tr>
+        <tr><td>Long-term memory</td><td><code>store.put(ns, key, value)</code>, <code>store.search(ns, query=, limit=)</code>. <code>PostgresStore</code> in prod. Namespace = (type, user_id).</td></tr>
+        <tr><td>Stream modes</td><td><code>values</code>, <code>updates</code>, <code>messages</code>, <code>custom</code>, <code>debug</code></td></tr>
+        <tr><td>LangChain 1.0</td><td><code>create_agent</code> + middleware (summarisation, HITL). Built on LangGraph 1.0 (Oct 2025).</td></tr>
+        <tr><td>CrewAI</td><td>Agent(role, goal, backstory, tools, max_iter), Task(description, expected_output, context, output_pydantic, human_input), Crew(process=sequential/hierarchical, manager_llm), Flow (<code>@start</code>, <code>@listen</code>, <code>@router</code>). <code>kickoff(inputs=)</code>.</td></tr>
+        <tr><td>AutoGen</td><td>0.2 = chat (AG2 fork continues it). 0.4 (Jan 2025) = actor model: core / agentchat / ext. Termination: <code>MaxMessageTermination | TextMentionTermination</code>. Successor: Microsoft Agent Framework (AutoGen + SK, Oct 2025 preview).</td></tr>
+        <tr><td>LlamaIndex</td><td>Workflow, <code>@step</code>, <code>StartEvent</code> → custom Events → <code>StopEvent</code>, <code>Context</code>. <code>FunctionAgent</code>, <code>AgentWorkflow</code> + <code>can_handoff_to</code>. Workflow <code>timeout</code>.</td></tr>
+        <tr><td>NAT</td><td>NVIDIA, formerly AgentIQ. Framework-agnostic. YAML (llms / functions / workflow). <code>nat run | serve | eval</code>. Profiler + OpenTelemetry observability + MCP.</td></tr>
+        <tr><td>Structured output</td><td>Prompt &lt; validate+retry (Instructor <code>response_model</code>, <code>max_retries</code>) &lt; constrained decoding (strict mode, Outlines, XGrammar, vLLM). Strict: <code>additionalProperties:false</code>, all fields required.</td></tr>
+        <tr><td>Loop guards</td><td>Step cap, time cap, cost cap, repeated (tool, args) hash, handoff limit, graceful "wrap up" node</td></tr>
+        <tr><td>Memory types</td><td>Short-term (thread) · semantic (facts) · episodic (experiences) · procedural (instructions)</td></tr>
+        <tr><td>Context control</td><td><code>trim_messages(strategy="last", max_tokens, start_on="human", include_system=True)</code>, summarise at about 70–80% of budget, truncate tool outputs, keep tool_call/result pairs, reserve output tokens</td></tr>
+        <tr><td>Patterns</td><td>ReAct · plan-and-execute · supervisor · hierarchical · swarm/handoff · map-reduce · reflection</td></tr>
+        <tr><td>MCP</td><td>Anthropic 2024. JSON-RPC 2.0. stdio / Streamable HTTP. Tools / resources / prompts. OAuth 2.1. Linux Foundation (AAIF).</td></tr>
+        <tr><td>A2A</td><td>Google 2025, Linux Foundation. Agent Card, Task lifecycle, Messages/Parts, Artifacts, SSE / push.</td></tr>
+        <tr><td>Reliability math</td><td>0.95<sup>10</sup> ≈ 0.60. Each extra autonomous step compounds the error rate.</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+</main>
+</div>
+<script src="assets/app.js"></script>
+</body>
+</html>

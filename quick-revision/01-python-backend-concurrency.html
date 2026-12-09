@@ -1,0 +1,691 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>1. Python Backend &amp; Concurrency — Quick Revision</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-title="1. Python Backend &amp; Concurrency">
+<div class="layout">
+<aside class="sidebar"></aside>
+<main>
+  <h1>Python Backend &amp; Concurrency</h1>
+  <p class="subtitle">asyncio internals and fan-out patterns, FastAPI token streaming (SSE / WebSockets) with disconnect handling, Pydantic v2 for structured LLM output, core Python (decorators, context managers, memory, GIL) and testing async/LLM code, all from the angle of an LLM backend.</p>
+
+  <div class="tldr">
+    <h3>TL;DR — 60-second recap</h3>
+    <ul>
+      <li><strong>asyncio is single-threaded cooperative multitasking</strong>: one event loop, one thread, switches only at <code>await</code>. Great for thousands of concurrent LLM/HTTP calls; useless for CPU work.</li>
+      <li><strong>Fan-out</strong>: <code>asyncio.gather()</code> or (3.11+) <code>asyncio.TaskGroup</code>, which cancels siblings on the first failure. Bound concurrency with <code>asyncio.Semaphore(n)</code>, bound time with <code>asyncio.timeout()</code> (3.11+), and retry 429/5xx with exponential backoff plus jitter.</li>
+      <li><strong>A semaphore caps concurrency, not rate.</strong> For RPM/TPM limits use a token bucket (e.g. <code>aiolimiter</code>) or a shared limiter in Redis.</li>
+      <li><strong>Event-loop starvation</strong>: any blocking call (<code>time.sleep</code>, <code>requests</code>, sync DB driver, tokenising a big PDF) inside <code>async def</code> freezes every request. Fix with async libraries, <code>asyncio.to_thread()</code>, or a process pool.</li>
+      <li><strong><code>to_thread</code> does NOT bypass the GIL.</strong> It helps with blocking I/O and GIL-releasing C code (numpy, hashlib, many Rust tokenisers). Pure-Python CPU work needs <code>ProcessPoolExecutor</code> (or a free-threaded build).</li>
+      <li><strong>FastAPI</strong> = ASGI (Starlette) + Pydantic + DI + OpenAPI. <code>async def</code> routes run on the loop; plain <code>def</code> routes run in a threadpool (40 threads by default via AnyIO).</li>
+      <li><strong>Token streaming</strong>: SSE (<code>text/event-stream</code>, <code>data: ...\n\n</code>) through <code>StreamingResponse</code> wrapping an async generator. Use WebSockets only when you need bidirectional traffic (voice, barge-in, collaborative sessions).</li>
+      <li><strong>Client disconnects</strong>: Starlette cancels the streaming generator. Catch <code>asyncio.CancelledError</code> or use <code>finally</code> to <strong>close the upstream LLM stream</strong> so you stop paying for tokens. <code>await request.is_disconnected()</code> lets you poll explicitly.</li>
+      <li><strong>Pydantic v2</strong> (Rust core): <code>model_validate_json</code> (parse and validate in one pass), <code>model_json_schema()</code> (feeds tool or structured-output schemas), <code>@field_validator</code>/<code>@model_validator</code>, <code>ConfigDict(extra="forbid")</code>.</li>
+      <li><strong>GIL</strong>: one thread runs Python bytecode at a time. Free-threaded CPython (PEP 703) was experimental in 3.13 and is officially supported but <em>not default</em> in 3.14 (PEP 779).</li>
+      <li><strong>Testing</strong>: <code>pytest-asyncio</code> or the AnyIO plugin, <code>AsyncMock</code> for SDK clients, <code>respx</code> for httpx, <code>httpx.AsyncClient(transport=ASGITransport(app))</code> for endpoints, and snapshot tests (syrupy/inline-snapshot) for prompts. Never hit a real LLM in unit tests.</li>
+    </ul>
+  </div>
+
+  <section>
+    <h2>asyncio: Event Loop Internals</h2>
+    <p>An event loop is a scheduler that runs callbacks and coroutine steps on <strong>one thread</strong>. Coroutines voluntarily give up control at <code>await</code>, and the loop resumes them when the I/O they wait on is ready. Concurrency comes from overlapping <em>waiting</em>, not from parallel execution.</p>
+
+    <h3>How one loop iteration works (CPython <code>BaseEventLoop._run_once</code>)</h3>
+    <div class="flow">            ┌───────────────────────────────────────────────────────────┐
+            │ 1. compute timeout = time until next timer in _scheduled  │
+            │    (0 if _ready already has callbacks)                    │
+            │ 2. selector.select(timeout)  ← epoll / kqueue / IOCP      │
+            │    OS reports which sockets are readable/writable         │
+            │ 3. push I/O callbacks + due timers (heap) into _ready     │
+            │ 4. run every callback currently in _ready (FIFO deque)    │
+            │    – a Task step = coro.send(None) until next await       │
+            └───────────────────────────────────────────────────────────┘
+                                   repeat forever</div>
+    <dl class="kv">
+      <dt>Coroutine</dt><dd>Object made by calling an <code>async def</code>. Calling it does nothing until something awaits it or wraps it in a Task.</dd>
+      <dt>Task</dt><dd>A Future subclass that drives a coroutine. Each "step" calls <code>coro.send()</code>. When the coroutine awaits a pending Future, the Task adds a done-callback and suspends. When the Future resolves, the next step is scheduled on <code>_ready</code>.</dd>
+      <dt>Future</dt><dd>Low-level placeholder for a result. Resolved by a callback (for example a socket becoming readable).</dd>
+      <dt>Selector / Proactor</dt><dd>Unix uses <code>SelectorEventLoop</code> (epoll on Linux, kqueue on macOS). Windows has defaulted to <code>ProactorEventLoop</code> (IOCP) since 3.8.</dd>
+      <dt>uvloop</dt><dd>Drop-in loop built on libuv. Typically 2–4x faster loop overhead. Uvicorn uses it automatically when installed (<code>uvicorn[standard]</code>, not on Windows).</dd>
+    </dl>
+    <pre><code class="language-python">import asyncio
+
+async def call_llm(i: int) -&gt; str:
+    await asyncio.sleep(1)          # stands in for network I/O; yields to the loop
+    return f"answer {i}"
+
+async def main() -&gt; None:
+    # 100 "calls" finish in ~1s, not ~100s: the waits overlap
+    results = await asyncio.gather(*(call_llm(i) for i in range(100)))
+    print(len(results))
+
+asyncio.run(main())   # creates the loop, runs main, cancels leftovers, closes loop</code></pre>
+    <div class="callout warn"><span class="label">Gotcha</span><p><code>asyncio.create_task()</code> keeps only a <strong>weak reference</strong> to the task. A fire-and-forget task with no strong reference can be garbage-collected mid-flight. Keep it in a set and discard on completion (<code>task.add_done_callback(tasks.discard)</code>), or better, use a <code>TaskGroup</code>.</p></div>
+    <div class="callout tip"><span class="label">Tip</span><p>3.12 added <code>asyncio.eager_task_factory</code>: a task runs synchronously until its first real suspension, which saves scheduling overhead for coroutines that often return from cache. 3.14 adds <code>python -m asyncio ps &lt;PID&gt;</code> / <code>pstree &lt;PID&gt;</code> to inspect the running tasks of a live process.</p></div>
+
+    <h3>async / await semantics</h3>
+    <ul>
+      <li><code>await</code> works only on awaitables: coroutines, Tasks, Futures, or objects with <code>__await__</code>.</li>
+      <li><code>await coro()</code> runs it <em>sequentially</em>. Concurrency only happens when you create Tasks (<code>create_task</code>, <code>gather</code>, <code>TaskGroup</code>).</li>
+      <li><code>async for</code> uses <code>__aiter__</code>/<code>__anext__</code> (async generators, streaming SDK responses). <code>async with</code> uses <code>__aenter__</code>/<code>__aexit__</code> (clients, sessions, locks).</li>
+      <li>Cancellation is delivered as <code>asyncio.CancelledError</code> (a <code>BaseException</code> since 3.8) raised <em>at the current await point</em>. Clean up and re-raise it. Never swallow it.</li>
+    </ul>
+    <div class="callout warn"><span class="label">Gotcha</span><p>The classic bug is <code>for p in prompts: r = await llm(p)</code>: it is serial, with N times the latency. The second classic bug is <code>except Exception:</code> around awaits in Python ≤3.7 code that also caught cancellation. In 3.8+ <code>CancelledError</code> is not an <code>Exception</code>, but a bare <code>except:</code> still swallows it.</p></div>
+  </section>
+
+  <section>
+    <h2>Fan-out: gather, TaskGroup, Semaphores, Timeouts, Retries</h2>
+
+    <h3>gather vs TaskGroup vs as_completed</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>API</th><th>On first exception</th><th>Result order</th><th>Use when</th></tr></thead>
+      <tbody>
+        <tr><td><code>gather(*aws)</code></td><td>Propagates the first exception to the awaiter. <strong>Other tasks keep running</strong> (not cancelled).</td><td>Input order</td><td>Simple fan-out where you collect everything</td></tr>
+        <tr><td><code>gather(..., return_exceptions=True)</code></td><td>Exceptions are returned as values in the list</td><td>Input order</td><td>Best-effort batch: "score 500 docs, tolerate failures"</td></tr>
+        <tr><td><code>async with asyncio.TaskGroup()</code> (3.11+)</td><td><strong>Cancels all siblings</strong>, then raises <code>ExceptionGroup</code> (handle with <code>except*</code>)</td><td>Read <code>task.result()</code></td><td>All-or-nothing work with structured concurrency (no leaked tasks). This is the modern default.</td></tr>
+        <tr><td><code>asyncio.as_completed(aws)</code></td><td>Raised when you await that item</td><td>Completion order</td><td>Stream partial results to the UI as they land. In 3.13+ it is also an async iterator.</td></tr>
+        <tr><td><code>asyncio.wait(aws, return_when=FIRST_COMPLETED)</code></td><td>Doesn't raise; returns <code>(done, pending)</code></td><td>Sets</td><td>Hedged requests and racing two providers</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>Production fan-out: Semaphore + timeout + retries</h3>
+    <pre><code class="language-python">import asyncio, random
+import httpx
+from openai import AsyncOpenAI, APIStatusError, APITimeoutError, RateLimitError
+
+client = AsyncOpenAI(max_retries=0, timeout=30.0)   # we own retries here
+sem = asyncio.Semaphore(20)                          # max 20 in-flight calls
+
+RETRYABLE = (RateLimitError, APITimeoutError, httpx.TransportError)
+
+async def complete(prompt: str, attempts: int = 4) -&gt; str:
+    for attempt in range(attempts):
+        try:
+            async with sem:                          # hold slot only while calling
+                async with asyncio.timeout(45):      # 3.11+; overall per-attempt budget
+                    r = await client.chat.completions.create(
+                        model="gpt-4o-mini",
+                        messages=[{"role": "user", "content": prompt}],
+                    )
+                    return r.choices[0].message.content or ""
+        except (*RETRYABLE, TimeoutError):
+            pass                                     # transient: back off and retry
+        except APIStatusError as e:
+            if e.status_code &lt; 500:                 # 4xx (except 429) = bug, don't retry
+                raise
+        if attempt == attempts - 1:
+            raise
+        await asyncio.sleep(min(30, 2 ** attempt) * random.uniform(0.5, 1.5))  # backoff+jitter
+    raise AssertionError("unreachable")
+
+async def fan_out(prompts: list[str]) -&gt; list[str]:
+    async with asyncio.TaskGroup() as tg:
+        tasks = [tg.create_task(complete(p)) for p in prompts]
+    return [t.result() for t in tasks]</code></pre>
+    <ul>
+      <li><strong>Sleep outside the semaphore</strong>, so a backing-off call doesn't hold a slot.</li>
+      <li><strong>Honour <code>Retry-After</code></strong> on 429s when the provider sends it. Vendor SDKs (OpenAI, Anthropic) retry 408/409/429/5xx with backoff by default (<code>max_retries=2</code>). Disable them or account for them, otherwise retries multiply (SDK 2 × yours 4 = 12 attempts).</li>
+      <li><code>tenacity</code> works with <code>async def</code>: <code>@retry(wait=wait_random_exponential(1, 30), stop=stop_after_attempt(4), retry=retry_if_exception_type(...))</code>.</li>
+      <li><code>asyncio.timeout()</code> (3.11+) replaces <code>wait_for</code> for blocks. It raises built-in <code>TimeoutError</code> and has <code>reschedule()</code> for deadline propagation. <code>asyncio.timeout_at(loop.time()+x)</code> gives you a shared absolute deadline.</li>
+    </ul>
+    <div class="callout warn"><span class="label">Gotcha</span><p><strong>A semaphore caps concurrency, not throughput.</strong> 20 concurrent calls averaging 0.5s is about 2,400 RPM. If your quota is 500 RPM or 200k TPM you still get 429s. Use a token bucket keyed on requests <em>and</em> estimated tokens (<code>aiolimiter.AsyncLimiter</code>, or Redis-backed when you have many workers, because each process otherwise has its own semaphore).</p></div>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Creating a semaphore at import time was a problem before 3.10 (bound to the wrong loop). In 3.10+ primitives bind lazily to the running loop on first use. Still, never share one asyncio primitive across loops or threads.</p></div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"For LLM fan-out I use a TaskGroup for structured concurrency, a semaphore sized to the provider's concurrency budget, a token-bucket limiter for RPM/TPM, per-attempt <code>asyncio.timeout</code>, and retries with jittered exponential backoff only on 429/5xx/timeouts. I also make sure SDK retries and my retries don't compound."</p></div>
+
+    <h3>Hedged requests and racing providers</h3>
+    <pre><code class="language-python">async def race(prompt: str) -&gt; str:
+    a = asyncio.create_task(call_primary(prompt))
+    b = asyncio.create_task(call_fallback(prompt))
+    done, pending = await asyncio.wait({a, b}, return_when=asyncio.FIRST_COMPLETED)
+    for t in pending:
+        t.cancel()                    # stop paying for the loser
+    return done.pop().result()</code></pre>
+  </section>
+
+  <section>
+    <h2>Offloading Blocking Work &amp; Avoiding Event-Loop Starvation</h2>
+    <p><strong>Starvation</strong> means a callback runs too long without awaiting, so no other coroutine (health checks, other users' streams, heartbeats) can progress. In an LLM backend the usual suspects are sync SDKs (<code>requests</code>, <code>boto3</code>, sync <code>openai.OpenAI</code>), sync DB drivers, PDF parsing, tokenising and chunking large docs, local embedding models, big <code>json.loads</code>, and regex over megabytes.</p>
+
+    <h3>Detecting it</h3>
+    <ul>
+      <li><code>asyncio.run(main(), debug=True)</code> or <code>PYTHONASYNCIODEBUG=1</code> logs callbacks slower than <code>loop.slow_callback_duration</code> (default <strong>0.1 s</strong>) and warns about never-awaited coroutines.</li>
+      <li>Symptoms: p99 latency spikes across <em>all</em> endpoints at once, SSE streams stutter in bursts, <code>/health</code> times out under load.</li>
+      <li>Tools: <code>py-spy dump</code>/<code>py-spy top</code> on the worker, loop-lag metric (schedule <code>sleep(1)</code> and measure the drift), and 3.14 <code>python -m asyncio pstree</code>.</li>
+    </ul>
+
+    <h3>Choosing the offload mechanism</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Work type</th><th>Tool</th><th>Why</th></tr></thead>
+      <tbody>
+        <tr><td>Blocking I/O with no async lib (sync SDK, file I/O)</td><td><code>await asyncio.to_thread(fn, *args)</code> (3.9+)</td><td>Threads release the GIL while blocked in I/O syscalls</td></tr>
+        <tr><td>CPU work in C/Rust that releases the GIL (numpy, hashlib, zlib, HF <code>tokenizers</code>, onnxruntime, torch ops)</td><td><code>to_thread</code> or a dedicated <code>ThreadPoolExecutor</code></td><td>Real parallelism, because the native code runs without the GIL</td></tr>
+        <tr><td>Pure-Python CPU work (custom chunker, regex-heavy cleaning, pure-Python parsing)</td><td><code>loop.run_in_executor(ProcessPoolExecutor(), fn, arg)</code></td><td>Separate processes, each with its own GIL. Args and results must be picklable.</td></tr>
+        <tr><td>Heavy or long jobs (ingest 10k PDFs, fine-tune, batch embeddings)</td><td>Task queue: Celery, RQ, Arq, Dramatiq, Temporal</td><td>Durable, retryable, scales independently of the API tier</td></tr>
+        <tr><td>Short CPU slice inside a loop</td><td><code>await asyncio.sleep(0)</code> every N iterations</td><td>Yields to the loop. A band-aid, not a fix.</td></tr>
+      </tbody>
+    </table></div>
+    <pre><code class="language-python">import asyncio
+from concurrent.futures import ProcessPoolExecutor
+
+pool = ProcessPoolExecutor(max_workers=4)   # create once (e.g. in FastAPI lifespan)
+
+def chunk_document(text: str) -&gt; list[str]:      # pure-Python, CPU-bound
+    ...
+
+async def ingest(text: str) -&gt; list[str]:
+    raw = await asyncio.to_thread(read_s3_object_sync, "bucket/key")   # blocking I/O
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(pool, chunk_document, raw)       # true parallelism</code></pre>
+    <div class="callout warn"><span class="label">Gotcha</span><p><strong><code>to_thread</code> does not make pure-Python CPU work faster or parallel.</strong> The worker thread still needs the GIL to run bytecode, and it competes with the event-loop thread (the GIL switch interval is 5 ms, <code>sys.getswitchinterval()</code>). The loop gets <em>some</em> time slices, so it stays partly responsive, but throughput doesn't improve and latency still suffers. The default executor has <code>min(32, os.cpu_count() + 4)</code> threads and is shared by every <code>to_thread</code> call, so saturating it queues all offloaded work.</p></div>
+    <div class="callout tip"><span class="label">Tip</span><p>Process pools: on Linux, 3.14 changed the default start method from <code>fork</code> to <code>forkserver</code>; macOS and Windows use <code>spawn</code>. Your worker function must be importable at module top level, and startup costs tens to hundreds of ms, so create pools once. 3.14 also adds <code>concurrent.futures.InterpreterPoolExecutor</code> (subinterpreters, each with its own GIL, PEP 734), a lighter-weight middle ground that is still maturing.</p></div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"<code>to_thread</code> is for blocking I/O or native code that releases the GIL. For pure-Python CPU work I use a process pool or move it to a worker queue. And I monitor loop lag, because one sync call in an <code>async def</code> route degrades every concurrent stream on that worker."</p></div>
+  </section>
+
+  <section>
+    <h2>API Frameworks: FastAPI vs Flask vs Django</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th></th><th>FastAPI</th><th>Flask</th><th>Django (+DRF / Ninja)</th></tr></thead>
+      <tbody>
+        <tr><td>Interface</td><td>ASGI (Starlette), native async</td><td>WSGI. <code>async def</code> views since 2.0, but each runs in a per-request event loop on a worker thread, so it doesn't scale concurrency</td><td>WSGI or ASGI. Async views since 3.1, async ORM API since 4.1 (much still wraps sync drivers via threads)</td></tr>
+        <tr><td>Validation / schema</td><td>Pydantic v2 built in, auto OpenAPI + Swagger UI</td><td>Extensions (marshmallow, flask-pydantic, APIFlask)</td><td>DRF serializers. Django Ninja gives a Pydantic/FastAPI-like style.</td></tr>
+        <tr><td>Streaming</td><td><code>StreamingResponse</code> with async generators, WebSockets built in</td><td><code>Response(generator)</code> (sync). WebSockets need extensions.</td><td><code>StreamingHttpResponse</code> (async iterators under ASGI since 4.2). WebSockets need Channels.</td></tr>
+        <tr><td>DI</td><td><code>Depends()</code>, including yield-dependencies for setup/teardown</td><td>None (globals, <code>g</code>)</td><td>None. Middleware and app config instead.</td></tr>
+        <tr><td>Best for</td><td>LLM / agent APIs, streaming, high-concurrency I/O, microservices</td><td>Small sync services and legacy code</td><td>Data-heavy products needing admin, auth, ORM, migrations</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>FastAPI execution model (the thing interviewers probe)</h3>
+    <ul>
+      <li><code>async def</code> endpoint: runs <strong>on the event loop</strong>. Any blocking call inside blocks everyone.</li>
+      <li><code>def</code> endpoint (and <code>def</code> dependencies): run in AnyIO's threadpool, default <strong>40</strong> tokens (adjust via <code>anyio.to_thread.current_default_thread_limiter().total_tokens</code>). Safe for sync libraries, but capped.</li>
+      <li>Rule: use <code>async def</code> only if everything inside is async. Otherwise use plain <code>def</code>, or wrap the blocking parts with <code>to_thread</code> / <code>run_in_threadpool</code>.</li>
+      <li>Deploy with <code>uvicorn</code> (or <code>fastapi run</code>) using several worker processes (<code>--workers N</code>, or gunicorn with <code>uvicorn.workers.UvicornWorker</code>, or one process per container scaled horizontally on K8s).</li>
+    </ul>
+    <pre><code class="language-python">from contextlib import asynccontextmanager
+from fastapi import FastAPI, Depends, Request
+import httpx
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.http = httpx.AsyncClient(timeout=httpx.Timeout(30, connect=5),
+                                       limits=httpx.Limits(max_connections=100))
+    yield                                  # app serves requests here
+    await app.state.http.aclose()          # graceful shutdown
+
+app = FastAPI(lifespan=lifespan)
+
+def get_http(request: Request) -&gt; httpx.AsyncClient:
+    return request.app.state.http
+
+@app.get("/health")
+async def health(http: httpx.AsyncClient = Depends(get_http)) -&gt; dict:
+    return {"ok": True}</code></pre>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Creating a new <code>AsyncOpenAI()</code> or <code>httpx.AsyncClient()</code> per request throws away connection pooling and TLS sessions and can leak sockets. Create the client once in the <code>lifespan</code> and share it. <code>@app.on_event("startup")</code> is deprecated in favour of lifespan.</p></div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"I default to FastAPI for LLM services because the workload is I/O-bound and streaming-heavy. ASGI gives cheap concurrency, Pydantic gives typed contracts that double as tool and output schemas, and OpenAPI gives the frontend a contract. I'd pick Django when the product needs an admin, auth and a relational domain model, possibly with FastAPI next to it for the AI endpoints."</p></div>
+  </section>
+
+  <section>
+    <h2>Token Streaming: Generators, SSE, WebSockets, StreamingResponse</h2>
+
+    <h3>Generators (the foundation)</h3>
+    <ul>
+      <li>A function containing <code>yield</code> returns a lazy iterator. State is suspended between items, so memory is O(1) per item. This is ideal for streaming tokens or reading huge files.</li>
+      <li><code>yield from</code> delegates to a sub-generator. <code>gen.send(x)</code> pushes values in. <code>gen.close()</code> raises <code>GeneratorExit</code> at the paused <code>yield</code>, which runs your <code>finally</code>.</li>
+      <li><strong>Async generators</strong> (<code>async def</code> + <code>yield</code>) can <code>await</code> between yields and are consumed with <code>async for</code>. Clean up via <code>await agen.aclose()</code> or <code>contextlib.aclosing(agen)</code> (3.10+).</li>
+    </ul>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Don't <code>yield</code> inside an <code>async with asyncio.TaskGroup()</code> or <code>asyncio.timeout()</code> block in an async generator: the consumer controls when you resume, so cancel scopes leak across yields. Also don't <code>break</code> out of <code>async for</code> over an async generator without <code>aclosing()</code>, because cleanup then happens late, at GC.</p></div>
+
+    <h3>SSE vs WebSockets vs alternatives</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th></th><th>SSE</th><th>WebSockets</th><th>Chunked HTTP / NDJSON</th></tr></thead>
+      <tbody>
+        <tr><td>Direction</td><td>Server → client</td><td>Bidirectional, full duplex</td><td>Server → client</td></tr>
+        <tr><td>Protocol</td><td>Plain HTTP, <code>text/event-stream</code></td><td>HTTP Upgrade, then WS frames</td><td>Plain HTTP</td></tr>
+        <tr><td>Reconnect</td><td>Built into browser <code>EventSource</code> (<code>retry:</code>, <code>Last-Event-ID</code>)</td><td>DIY</td><td>DIY</td></tr>
+        <tr><td>Infra friendliness</td><td>Works through proxies, LBs and CDNs. Needs buffering disabled.</td><td>Needs sticky / upgrade-aware LBs and idle-timeout tuning</td><td>Good</td></tr>
+        <tr><td>Use for</td><td>Chat token streaming (OpenAI, Anthropic and most LLM APIs use SSE)</td><td>Voice/realtime, user interrupts mid-generation, multiplayer or collaborative agents</td><td>Server-to-server, simple clients</td></tr>
+      </tbody>
+    </table></div>
+    <p><strong>SSE wire format:</strong> lines of <code>field: value</code>, events separated by a blank line. Fields are <code>data</code>, <code>event</code>, <code>id</code>, <code>retry</code>. Lines starting with <code>:</code> are comments, useful as keep-alive pings.</p>
+    <pre><code>event: token
+data: {"delta": "Hel"}
+
+event: token
+data: {"delta": "lo"}
+
+: ping
+
+event: done
+data: {"usage": {"prompt_tokens": 12, "completion_tokens": 2}}
+</code></pre>
+
+    <h3>FastAPI SSE endpoint proxying an LLM stream, with disconnect cancellation</h3>
+    <pre><code class="language-python">import asyncio, json
+from fastapi import FastAPI, Request
+from fastapi.responses import StreamingResponse
+from openai import AsyncOpenAI
+from pydantic import BaseModel
+
+app = FastAPI()
+client = AsyncOpenAI()
+
+class ChatIn(BaseModel):
+    message: str
+
+def sse(event: str, data: dict) -&gt; str:
+    return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+@app.post("/chat/stream")
+async def chat_stream(body: ChatIn, request: Request):
+    async def gen():
+        stream = await client.chat.completions.create(
+            model="gpt-4o-mini", stream=True,
+            messages=[{"role": "user", "content": body.message}],
+            stream_options={"include_usage": True},
+        )
+        try:
+            async for chunk in stream:
+                if await request.is_disconnected():     # explicit poll (optional)
+                    break
+                if chunk.choices and (delta := chunk.choices[0].delta.content):
+                    yield sse("token", {"delta": delta})
+                if chunk.usage:
+                    yield sse("done", {"usage": chunk.usage.model_dump()})
+        except asyncio.CancelledError:
+            # Starlette cancels us when the client goes away
+            raise
+        finally:
+            await stream.close()      # close upstream HTTP -&gt; stop generating/billing
+
+    return StreamingResponse(gen(), media_type="text/event-stream", headers={
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",    # stop nginx buffering the stream
+    })</code></pre>
+    <ul>
+      <li><strong>How disconnects surface:</strong> Starlette's <code>StreamingResponse</code> concurrently listens for the ASGI <code>http.disconnect</code> message. When it arrives, it cancels the task iterating your generator, so <code>CancelledError</code> is raised at the current <code>await</code> and your <code>finally</code> runs. Writing to a closed socket can also raise (e.g. <code>ClientDisconnect</code> / <code>OSError</code>) depending on the server.</li>
+      <li><code>await request.is_disconnected()</code> is a non-blocking check, useful <em>between</em> expensive steps (e.g. before starting the next agent tool call) or when you are not awaiting anything cancellable.</li>
+      <li><strong>Cancel upstream</strong>: closing the provider stream closes the HTTP connection. Providers generally stop generating once the connection drops, though billing semantics vary, so check. Persist partial output and usage in <code>finally</code> for audit and cost tracking.</li>
+      <li><code>sse-starlette</code>'s <code>EventSourceResponse</code> adds automatic pings, proper headers and disconnect handling, which saves boilerplate.</li>
+      <li>Browser <code>EventSource</code> supports <strong>GET only, no custom headers</strong>. For POST bodies and auth headers (the usual chat case) use <code>fetch()</code> + <code>ReadableStream</code>, or a library like <code>@microsoft/fetch-event-source</code>.</li>
+    </ul>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Streams that "arrive all at once" are almost always <strong>buffering</strong>: nginx (<code>proxy_buffering off</code> or <code>X-Accel-Buffering: no</code>), gzip/compression middleware (<code>GZipMiddleware</code> buffers small chunks), a CDN, or the API gateway. Also watch LB idle timeouts (AWS ALB defaults to 60 s). Send <code>: ping</code> comments every 10–15 s during long tool calls. Under HTTP/1.1, browsers allow only about 6 connections per origin, so many SSE tabs exhaust it. HTTP/2 fixes this.</p></div>
+
+    <h3>WebSocket variant (bidirectional: user can interrupt)</h3>
+    <pre><code class="language-python">from fastapi import WebSocket, WebSocketDisconnect
+
+@app.websocket("/ws/chat")
+async def ws_chat(ws: WebSocket):
+    await ws.accept()
+    current: asyncio.Task | None = None
+    try:
+        while True:
+            msg = await ws.receive_json()
+            if msg["type"] == "cancel" and current:
+                current.cancel()                       # barge-in / stop button
+            elif msg["type"] == "prompt":
+                current = asyncio.create_task(stream_to_ws(ws, msg["text"]))
+    except WebSocketDisconnect:
+        if current:
+            current.cancel()</code></pre>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"I stream with SSE by default. It's plain HTTP, works through proxies, and matches how the providers stream. The generator wraps the upstream stream in try/finally so a client disconnect cancels the upstream call and we record partial usage. I switch to WebSockets only when the client needs to talk back mid-stream, like voice or interrupts."</p></div>
+  </section>
+
+  <section>
+    <h2>Pydantic v2 for Structured LLM Outputs</h2>
+    <p>Pydantic v2 (2023+, core rewritten in Rust as <code>pydantic-core</code>) is typically 5–50x faster than v1. In LLM systems it is the contract layer: request/response models, tool argument schemas, structured-output schemas, config (<code>pydantic-settings</code>) and validation of model outputs before they reach business logic.</p>
+
+    <h3>v2 API you must know (v1 name → v2)</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>v1</th><th>v2</th><th>Note</th></tr></thead>
+      <tbody>
+        <tr><td><code>parse_obj</code></td><td><code>Model.model_validate(obj)</code></td><td>From dict or objects (<code>from_attributes=True</code> for ORM objects)</td></tr>
+        <tr><td><code>parse_raw</code></td><td><code>Model.model_validate_json(s)</code></td><td>Parses and validates in Rust in one pass. Faster than <code>json.loads</code> + validate.</td></tr>
+        <tr><td><code>.dict()</code> / <code>.json()</code></td><td><code>model_dump()</code> / <code>model_dump_json()</code></td><td><code>mode="json"</code>, <code>exclude_none</code>, <code>by_alias</code></td></tr>
+        <tr><td><code>.schema()</code></td><td><code>Model.model_json_schema()</code></td><td>JSON Schema for tools and structured outputs</td></tr>
+        <tr><td><code>@validator</code> / <code>@root_validator</code></td><td><code>@field_validator</code> / <code>@model_validator</code></td><td><code>mode="before" | "after" | "wrap"</code></td></tr>
+        <tr><td><code>class Config</code></td><td><code>model_config = ConfigDict(...)</code></td><td><code>extra="forbid"</code>, <code>strict=True</code>, <code>frozen=True</code></td></tr>
+        <tr><td><code>parse_obj_as</code></td><td><code>TypeAdapter(list[Item]).validate_python(x)</code></td><td>Validate non-model types</td></tr>
+      </tbody>
+    </table></div>
+    <pre><code class="language-python">from typing import Annotated, Literal
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+
+class Citation(BaseModel):
+    doc_id: str
+    quote: Annotated[str, Field(max_length=500)]
+
+class Answer(BaseModel):
+    model_config = ConfigDict(extra="forbid")          # reject hallucinated keys
+    answer: str = Field(description="Final answer, grounded in sources")
+    confidence: Annotated[float, Field(ge=0, le=1)]
+    intent: Literal["faq", "billing", "escalate"]
+    citations: list[Citation] = []
+
+    @field_validator("answer")
+    @classmethod
+    def not_empty(cls, v: str) -&gt; str:
+        if not v.strip():
+            raise ValueError("empty answer")
+        return v.strip()
+
+    @model_validator(mode="after")
+    def need_citations(self) -&gt; "Answer":
+        if self.intent != "escalate" and not self.citations:
+            raise ValueError("non-escalation answers must cite sources")
+        return self
+
+schema = Answer.model_json_schema()     # -&gt; send as tool / response_format schema
+try:
+    ans = Answer.model_validate_json(llm_raw_text)
+except ValidationError as e:
+    feedback = e.errors()               # feed back to the LLM for a repair retry</code></pre>
+
+    <h3>Getting structured output from LLMs</h3>
+    <ul>
+      <li><strong>Native structured outputs / constrained decoding</strong>: OpenAI <code>client.chat.completions.parse(response_format=Answer)</code> or <code>client.responses.parse(text_format=Answer)</code> (older SDKs used <code>client.beta.chat.completions.parse</code>). Strict mode requires every field to be required (model optional values as <code>X | None</code>), <code>additionalProperties: false</code>, and a supported subset of JSON Schema. vLLM and other open servers offer guided decoding (xgrammar / outlines).</li>
+      <li><strong>Tool / function calling</strong>: pass <code>model_json_schema()</code> as the tool's input schema, then validate the returned arguments with <code>model_validate_json</code>.</li>
+      <li><strong>Validate-and-repair loop</strong>: on <code>ValidationError</code>, send <code>e.errors()</code> back to the model and retry (cap at 1–3 attempts). The <code>instructor</code> library wraps this pattern.</li>
+      <li><strong>Discriminated unions</strong> for agent actions: <code>Annotated[Search | Answer | Handoff, Field(discriminator="type")]</code>. Validation is faster and the error messages are clearer.</li>
+      <li><strong>Partial JSON while streaming</strong>: <code>pydantic_core.from_json(buf, allow_partial=True)</code> parses an incomplete JSON prefix so the UI can render fields as they stream.</li>
+    </ul>
+    <div class="callout warn"><span class="label">Gotcha</span><p>A schema guarantees <em>shape</em>, not <em>truth</em>. A perfectly valid <code>Answer</code> can still be hallucinated. Pair it with business-rule validators (does the cited <code>doc_id</code> exist in the retrieved set?) and evals. Also, <code>Field(description=...)</code> text ends up in the schema the model reads, so descriptions are part of your prompt.</p></div>
+    <div class="callout tip"><span class="label">Tip</span><p>Pydantic's lax mode coerces <code>"3"</code> into <code>3</code>, which is often what you want from LLM output. Use <code>strict=True</code> on fields where coercion would hide bugs, such as IDs and booleans.</p></div>
+  </section>
+
+  <section>
+    <h2>Core Python: Decorators &amp; Context Managers</h2>
+
+    <h3>Decorators</h3>
+    <p>A decorator is a callable that takes a function and returns a replacement: <code>@d def f</code> is <code>f = d(f)</code>. With arguments it becomes a factory: <code>@d(x)</code> is <code>f = d(x)(f)</code>. Use them for cross-cutting concerns such as retries, timing and tracing, caching, auth and rate limits. Always apply <code>functools.wraps</code> to preserve <code>__name__</code>, the docstring and the signature, which FastAPI's DI depends on.</p>
+    <pre><code class="language-python">import functools, inspect, time, logging
+from typing import Callable, ParamSpec, TypeVar, Awaitable
+
+P = ParamSpec("P"); R = TypeVar("R")
+log = logging.getLogger(__name__)
+
+def timed(name: str):
+    def deco(fn: Callable[P, Awaitable[R]]) -&gt; Callable[P, Awaitable[R]]:
+        if not inspect.iscoroutinefunction(fn):
+            raise TypeError("timed() expects an async function")
+        @functools.wraps(fn)
+        async def wrapper(*args: P.args, **kwargs: P.kwargs) -&gt; R:
+            t0 = time.perf_counter()
+            try:
+                return await fn(*args, **kwargs)
+            finally:
+                log.info("%s took %.1f ms", name, (time.perf_counter() - t0) * 1e3)
+        return wrapper
+    return deco
+
+@timed("llm.complete")
+async def complete(prompt: str) -&gt; str: ...</code></pre>
+    <div class="callout warn"><span class="label">Gotcha</span><p>A sync wrapper around an async function returns the coroutine without awaiting it, so timing is measured as ~0 ms and exceptions escape the try block. Write separate sync and async wrappers, chosen with <code>inspect.iscoroutinefunction</code>. Also, <code>functools.lru_cache</code> on an <code>async def</code> caches the <em>coroutine object</em>, which can only be awaited once. Use an async cache (e.g. <code>async-lru</code>, or a dict of Tasks/Futures).</p></div>
+
+    <h3>Context managers (<code>with</code> / <code>async with</code>)</h3>
+    <p>They guarantee setup and teardown even on exceptions or cancellation. <code>__exit__(exc_type, exc, tb)</code> runs on any exit, and returning <code>True</code> suppresses the exception (rarely what you want). Typical LLM-backend uses: HTTP clients and DB sessions, locks and semaphores, tracing spans, temp files, and timeouts (<code>asyncio.timeout</code> is itself an async context manager).</p>
+    <pre><code class="language-python">from contextlib import asynccontextmanager, AsyncExitStack
+
+@asynccontextmanager
+async def llm_span(name: str):
+    span = tracer.start_span(name)          # e.g. OpenTelemetry / Langfuse
+    try:
+        yield span
+    except Exception as e:
+        span.record_exception(e); raise
+    finally:
+        span.end()
+
+async def run_agent(tools: list[str]):
+    async with AsyncExitStack() as stack:  # dynamic number of resources
+        sessions = [await stack.enter_async_context(open_mcp_session(t)) for t in tools]
+        async with llm_span("agent.run"):
+            ...                             # all sessions closed in reverse order</code></pre>
+    <ul>
+      <li><code>contextlib.suppress(FileNotFoundError)</code>, <code>closing()</code>, <code>aclosing()</code>, <code>nullcontext()</code> (for optional managers) and <code>ExitStack</code> are worth naming.</li>
+      <li>FastAPI <strong>yield-dependencies</strong> are context managers per request: code after <code>yield</code> runs after the response is sent (for streaming responses, be aware of the ordering changes in recent FastAPI versions, so don't rely on a DB session from a dependency staying open through a long stream).</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Memory Management &amp; the GIL</h2>
+
+    <h3>Memory model</h3>
+    <dl class="kv">
+      <dt>Reference counting</dt><dd>The primary mechanism. An object is freed immediately when its refcount hits 0. Deterministic, which is why <code>with</code> and <code>del</code> behave predictably.</dd>
+      <dt>Cyclic GC</dt><dd>The <code>gc</code> module collects reference cycles (refcounting can't). Generational in ≤3.13. 3.14 moved to an incremental collector to cut pause times. <code>gc.freeze()</code> before forking keeps copy-on-write pages shared across pre-fork workers.</dd>
+      <dt>pymalloc</dt><dd>Small-object allocator (≤512 bytes) using arenas. Freed memory is often reused <em>inside</em> the process rather than returned to the OS, so RSS staying high is not proof of a leak.</dd>
+      <dt>Tools</dt><dd><code>tracemalloc</code> (snapshots and diffs), <code>memray</code> (native + Python, flame graphs), <code>objgraph</code>, <code>gc.get_referrers</code>, <code>py-spy</code> for CPU.</dd>
+    </dl>
+    <p><strong>Common leaks in LLM backends:</strong> unbounded in-process caches (conversation history dicts keyed by session, <code>lru_cache(maxsize=None)</code> on methods, which also pins <code>self</code>), accumulating full streamed responses or entire documents in memory instead of streaming, background tasks that never finish, per-request clients never closed, and large embedding arrays kept on module globals.</p>
+    <div class="callout tip"><span class="label">Tip</span><p>Use generators and streaming end to end (read file, chunk, embed in batches, upsert) so memory stays flat regardless of corpus size. <code>__slots__</code> (or <code>@dataclass(slots=True)</code>, 3.10+) cuts per-instance overhead for millions of small objects. As a safety net, recycle workers (<code>gunicorn --max-requests 1000 --max-requests-jitter 100</code>).</p></div>
+
+    <h3>The GIL</h3>
+    <ul>
+      <li>The <strong>Global Interpreter Lock</strong> lets only one thread execute Python bytecode at a time per interpreter. It protects refcounts and interpreter internals.</li>
+      <li>It is released during blocking I/O syscalls, <code>time.sleep</code>, and by C extensions that explicitly release it (numpy, many Rust/C++ libraries). The running thread is asked to drop it every switch interval (5 ms default).</li>
+      <li><strong>Implications</strong>: threads give concurrency for I/O and parallelism only for GIL-releasing native code. Pure-Python CPU work needs processes. asyncio is orthogonal: it is single-threaded anyway.</li>
+      <li><strong>The GIL does not make your code thread-safe.</strong> <code>x += 1</code> is several bytecodes and can interleave. Use <code>threading.Lock</code> for shared state across threads, and <code>asyncio.Lock</code> only for logic that spans <code>await</code>s within one loop.</li>
+    </ul>
+
+    <h3>Free-threaded Python (PEP 703) — status late 2026</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Version</th><th>Status</th></tr></thead>
+      <tbody>
+        <tr><td>3.13 (Oct 2024)</td><td>Experimental separate build (<code>python3.13t</code>). Large single-thread penalty because the specialising interpreter was disabled.</td></tr>
+        <tr><td>3.14 (Oct 2025)</td><td><strong>Officially supported, still optional</strong> (PEP 779, "phase II"). Specialisation re-enabled, so single-thread overhead is roughly 5–10%. The GIL build remains the default.</td></tr>
+        <tr><td>Future</td><td>Default-on only after ecosystem readiness (phase III), no fixed date. C extensions must declare free-threading support or the GIL is re-enabled at import (override with <code>PYTHON_GIL=0</code> / <code>-X gil=0</code>).</td></tr>
+      </tbody>
+    </table></div>
+    <p>Check with <code>sys._is_gil_enabled()</code> (3.13+) and <code>sysconfig.get_config_var("Py_GIL_DISABLED")</code>. For most LLM backends the bottleneck is network wait plus GPU inference elsewhere, so free-threading matters mainly for CPU-heavy preprocessing (parsing, chunking) and in-process embedding/reranking.</p>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"The GIL serialises bytecode, not I/O. LLM backends are I/O-bound, so asyncio scales them fine. For CPU-bound preprocessing I use processes or GIL-releasing native libraries. Free-threaded 3.14 is officially supported but opt-in, so I'd benchmark it on a specific CPU-heavy service and check C-extension compatibility before betting on it."</p></div>
+  </section>
+
+  <section>
+    <h2>Testing Async &amp; LLM Code with pytest</h2>
+
+    <h3>Running async tests</h3>
+    <ul>
+      <li><strong>pytest-asyncio</strong>: mark with <code>@pytest.mark.asyncio</code>, or set <code>asyncio_mode = "auto"</code> in config. The 1.x line (2025) removed the old <code>event_loop</code> fixture. Control loop sharing with <code>loop_scope</code> (e.g. <code>@pytest.mark.asyncio(loop_scope="session")</code>) and <code>asyncio_default_fixture_loop_scope</code>.</li>
+      <li><strong>AnyIO plugin</strong> (ships with anyio, so it's already installed with FastAPI): <code>@pytest.mark.anyio</code> plus an <code>anyio_backend</code> fixture that returns <code>"asyncio"</code>. Can also run on trio.</li>
+      <li>Async fixtures: <code>@pytest_asyncio.fixture</code> (strict mode) with <code>yield</code> for teardown.</li>
+    </ul>
+
+    <h3>The test pyramid for LLM apps</h3>
+    <div class="grid">
+      <div class="card"><h4>Unit (deterministic, fast)</h4><p>Mock the LLM client (<code>AsyncMock</code>) or the HTTP layer (<code>respx</code>). Test prompt assembly, parsing, Pydantic validation, retry logic, tool routing and error paths. Runs on every commit.</p></div>
+      <div class="card"><h4>Contract / snapshot</h4><p>Snapshot rendered prompts and tool schemas (<code>syrupy</code>, <code>inline-snapshot</code>) so prompt changes show up as reviewable diffs. Record and replay real HTTP with <code>vcrpy</code> / <code>pytest-recording</code>, scrubbing API keys.</p></div>
+      <div class="card"><h4>Integration / API</h4><p><code>httpx.AsyncClient(transport=ASGITransport(app=app))</code> plus <code>app.dependency_overrides</code> to inject a fake LLM. Assert SSE framing, disconnect cleanup and status codes.</p></div>
+      <div class="card"><h4>Evals (non-deterministic)</h4><p>Golden datasets scored with metrics or LLM-as-judge (RAGAS, DeepEval, promptfoo), run nightly or on prompt/model changes with thresholds. Kept separate from unit tests, because temperature 0 is still not fully deterministic.</p></div>
+    </div>
+    <pre><code class="language-python">import httpx, pytest, respx
+from unittest.mock import AsyncMock
+from httpx import ASGITransport
+from app.main import app, get_llm
+
+pytestmark = pytest.mark.anyio
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+async def test_retry_on_429():
+    with respx.mock(base_url="https://api.openai.com/v1") as mock:
+        route = mock.post("/chat/completions").mock(side_effect=[
+            httpx.Response(429, json={"error": {"message": "slow down"}}),
+            httpx.Response(200, json=FAKE_COMPLETION),
+        ])
+        assert await complete("hi") == "hello"
+        assert route.call_count == 2
+
+async def test_stream_endpoint():
+    async def fake_stream(_msg):
+        for tok in ["Hel", "lo"]:
+            yield tok
+    fake = AsyncMock(); fake.stream = fake_stream
+    app.dependency_overrides[get_llm] = lambda: fake
+    async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+        r = await c.post("/chat/stream", json={"message": "hi"})
+    assert 'data: {"delta": "Hel"}' in r.text
+    app.dependency_overrides.clear()
+
+def test_prompt_snapshot(snapshot):              # syrupy
+    assert build_prompt(question="refund?", docs=SAMPLE_DOCS) == snapshot</code></pre>
+    <div class="callout warn"><span class="label">Gotcha</span><p><code>MagicMock</code> on an async method returns a non-awaitable, so you get <code>TypeError: object MagicMock can't be used in 'await' expression</code>. Use <code>AsyncMock</code> (3.8+). <code>patch()</code> auto-uses <code>AsyncMock</code> when the target is an <code>async def</code>. Patch where the name is <em>looked up</em>, not where it's defined. Mocking an async iterator requires an object with <code>__aiter__</code>, or a real async generator as above.</p></div>
+    <div class="callout tip"><span class="label">Tip</span><p>Inject the LLM client behind a small interface (<code>Protocol</code> with <code>complete()</code> / <code>stream()</code>) and provide a <code>FakeLLM</code> that returns scripted outputs, including malformed JSON, timeouts and mid-stream errors. That is cleaner than patching SDK internals and survives SDK upgrades. Use <code>asyncio.timeout</code> in tests too, so a hung coroutine fails fast instead of freezing CI.</p></div>
+  </section>
+
+  <section>
+    <h2>Interview Q&amp;A</h2>
+
+    <details class="qa"><summary>Explain how the asyncio event loop actually schedules coroutines. <span class="tag">Basics</span></summary>
+      <div class="answer"><p>The loop runs on one thread and keeps a ready queue of callbacks plus a heap of timers. Each iteration computes a timeout from the nearest timer, blocks in <code>select</code>/<code>epoll</code>/IOCP for I/O readiness, moves ready I/O callbacks and due timers into the ready queue, then runs them all. A Task wraps a coroutine and advances it with <code>coro.send()</code> until it awaits a pending Future. The Task then registers a done-callback on that Future and returns control to the loop. When the socket is readable, the Future resolves and the Task's next step is scheduled. Nothing preempts a running coroutine, so it switches only at <code>await</code>.</p></div>
+    </details>
+
+    <details class="qa"><summary>gather vs TaskGroup — what differs when one LLM call fails? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p><code>gather</code> raises the first exception to the awaiter, but the other awaitables <strong>keep running</strong> in the background unless you cancel them. With <code>return_exceptions=True</code> it returns exceptions as values. <code>TaskGroup</code> (3.11+) implements structured concurrency: on the first failure it cancels all remaining tasks, waits for them, and raises an <code>ExceptionGroup</code> with every non-cancellation error, handled with <code>except*</code>. I use TaskGroup when the results are all-or-nothing (e.g. parallel retrieval steps that all feed one answer) and <code>gather(return_exceptions=True)</code> for best-effort batch jobs.</p></div>
+    </details>
+
+    <details class="qa"><summary>You must call an LLM for 10,000 documents under a 500 RPM / 150k TPM quota. Design it. <span class="tag senior">Architect</span></summary>
+      <div class="answer"><ul>
+        <li>Producer/consumer: an <code>asyncio.Queue</code> fed by a reader, consumed by N workers. Memory stays bounded and I avoid creating 10k tasks at once.</li>
+        <li>Two limiters: a semaphore for concurrent connections, plus a token bucket for requests/min and estimated tokens/min (tokenise the input and add <code>max_tokens</code>). With several processes or pods, use a shared Redis limiter.</li>
+        <li>Retries: 429/5xx/timeouts with jittered exponential backoff, honouring <code>Retry-After</code>. SDK retries off. Per-attempt <code>asyncio.timeout</code>.</li>
+        <li>Idempotency and checkpointing: write results keyed by doc hash so a restart resumes. Send permanently failing items to a dead-letter list.</li>
+        <li>Cost and latency: if latency isn't needed, the provider's <strong>Batch API</strong> (OpenAI/Anthropic) is roughly 50% cheaper with a 24h SLA and separate quota, which is often the right answer.</li>
+      </ul></div>
+    </details>
+
+    <details class="qa"><summary>Does a semaphore implement rate limiting? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>No. It limits <em>concurrency</em>, meaning how many calls are in flight at once. Throughput still equals concurrency divided by latency, so faster responses produce more requests per minute and can still break the quota. Rate limiting needs a time-based algorithm such as a token bucket or leaky bucket (<code>aiolimiter</code>, or Redis plus Lua for distributed setups). In practice I use both: a semaphore to protect sockets and memory, and a bucket to respect RPM/TPM.</p></div>
+    </details>
+
+    <details class="qa"><summary>Does asyncio.to_thread() let CPU-bound Python run in parallel? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>Not for pure Python on a standard (GIL) build. The thread must hold the GIL to execute bytecode, so it time-slices with the event-loop thread every ~5 ms. The loop is no longer completely frozen, but there is no speedup and loop latency still degrades. <code>to_thread</code> is right for blocking I/O and for native code that releases the GIL (numpy, hashlib, Rust tokenisers, onnxruntime). For pure-Python CPU work use <code>ProcessPoolExecutor</code> via <code>run_in_executor</code>, a task queue, or test a free-threaded 3.14 build. It also shares the default executor (<code>min(32, cpu+4)</code> threads), so a flood of <code>to_thread</code> calls queues up.</p></div>
+    </details>
+
+    <details class="qa"><summary>p99 latency spikes for all endpoints under load, CPU is ~100% on one core. Diagnose. <span class="tag senior">Scenario</span></summary>
+      <div class="answer"><p>That's classic event-loop starvation. Steps:</p><ul>
+        <li><code>py-spy dump --pid</code> / <code>py-spy top</code> on a worker to see which function is hogging the loop thread.</li>
+        <li>Enable asyncio debug in staging to log slow callbacks (&gt;100 ms) and track a loop-lag metric.</li>
+        <li>Usual culprits: a sync SDK (<code>requests</code>, <code>boto3</code>, sync OpenAI client) or sync DB driver inside an <code>async def</code> route, tokenisation or PDF parsing inline, big JSON serialisation, or CPU-heavy regex.</li>
+        <li>Fix: switch to async clients, or make the route a plain <code>def</code> so FastAPI uses its threadpool. Offload CPU work to a process pool or queue. Add worker processes so one stuck loop doesn't take down all traffic.</li>
+      </ul></div>
+    </details>
+
+    <details class="qa"><summary>async def vs def endpoints in FastAPI — which should you use? <span class="tag">Basics</span></summary>
+      <div class="answer"><p><code>async def</code> runs directly on the event loop: best throughput, but only if every call inside is non-blocking. <code>def</code> runs in AnyIO's threadpool (40 threads by default), so blocking libraries are safe there, but concurrency is capped by the pool and threads cost more memory. The worst choice is <code>async def</code> containing blocking calls, because that stalls the whole worker. Dependencies follow the same rule.</p></div>
+    </details>
+
+    <details class="qa"><summary>Why FastAPI over Flask or Django for an LLM service? When would you not? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>LLM services are I/O-bound and streaming-heavy. FastAPI's ASGI base gives cheap concurrency for long-lived streams, and Pydantic models serve as request, response, tool and output schemas at once. You get OpenAPI for frontend contracts and DI for clients and auth. Flask's async support doesn't add real concurrency (WSGI, one request per worker thread). I'd keep Django when the product needs the admin, ORM, migrations, auth and permissions, perhaps with async views or a FastAPI sidecar for the AI endpoints. Team familiarity and an existing platform also count: rewriting a working Django monolith just for streaming is rarely justified, since Django under ASGI supports async streaming responses.</p></div>
+    </details>
+
+    <details class="qa"><summary>SSE vs WebSockets for streaming LLM tokens? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>SSE is one-way server-to-client over plain HTTP, with built-in reconnect and <code>Last-Event-ID</code>. It's proxy-friendly and is what OpenAI, Anthropic and others use. It covers 90% of chat UIs. WebSockets are full duplex and suit voice and realtime audio, user interrupts during generation, or collaborative multi-user agent sessions. They cost more operationally: sticky or upgrade-aware load balancers, custom reconnect and auth, and no HTTP caching or middleware semantics. Browser <code>EventSource</code> is GET-only, so chat clients typically use <code>fetch</code> streaming to POST.</p></div>
+    </details>
+
+    <details class="qa"><summary>A user closes the tab mid-generation. What happens in your FastAPI app, and what should happen? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>Starlette's <code>StreamingResponse</code> receives <code>http.disconnect</code> and cancels the task iterating the generator. <code>CancelledError</code> is raised at the current <code>await</code> (often the <code>async for</code> over the upstream stream). What <em>should</em> happen is that a <code>finally</code> block closes the upstream LLM stream, which drops the provider connection and stops generation, then persists partial text and usage for billing and audit, releases semaphores, and ends tracing spans. Re-raise <code>CancelledError</code> rather than swallowing it. For multi-step agents, also check <code>await request.is_disconnected()</code> before starting each expensive step (e.g. a tool call that isn't cancellable). If the work must finish regardless, such as a long report, decouple it: run it as a background job and let the client reconnect to a stream keyed by job ID.</p></div>
+    </details>
+
+    <details class="qa"><summary>Tokens arrive at the browser in one burst at the end. Why? <span class="tag senior">Scenario</span></summary>
+      <div class="answer"><p>Something is buffering. Check in order:</p><ul><li>The app builds the full string instead of yielding, or uses a sync generator doing blocking work.</li><li><code>GZipMiddleware</code> or other compression.</li><li>The nginx/ingress <code>proxy_buffering</code> (fix with <code>X-Accel-Buffering: no</code> or the config).</li><li>The CDN or API gateway (some buffer responses by default).</li><li>The client reading <code>response.json()</code> instead of the stream.</li></ul><p>Verify with <code>curl -N</code> directly against the pod, then through each hop. Also set <code>Cache-Control: no-cache</code> and send keep-alive pings so idle timeouts don't kill long streams.</p></div>
+    </details>
+
+    <details class="qa"><summary>How do you make an LLM reliably return a Pydantic object? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>Layered approach:</p><ol>
+        <li>Prefer native structured outputs or constrained decoding (OpenAI <code>parse(response_format=Model)</code> or strict JSON schema, vLLM guided decoding), or tool calling with <code>model_json_schema()</code>.</li>
+        <li>Always validate with <code>model_validate_json</code>, using <code>extra="forbid"</code>, <code>Literal</code>/enums and constrained fields.</li>
+        <li>Add semantic validators (e.g. cited IDs must be in the retrieved set).</li>
+        <li>On <code>ValidationError</code>, feed <code>e.errors()</code> back for 1–2 repair attempts (instructor does this).</li>
+        <li>After that, fall back to a safe default or escalate, and log the failure for evals.</li>
+      </ol><p>Keep schemas shallow and well described, because field descriptions are part of the prompt.</p></div>
+    </details>
+
+    <details class="qa"><summary>What changed from Pydantic v1 to v2 that matters for performance and migration? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>The core was rewritten in Rust (<code>pydantic-core</code>), typically 5–50x faster. Methods were renamed with a <code>model_</code> prefix (<code>model_validate</code>, <code>model_validate_json</code>, <code>model_dump</code>, <code>model_json_schema</code>). Validators changed to <code>@field_validator</code>/<code>@model_validator</code> with <code>before</code>/<code>after</code>/<code>wrap</code> modes. Config moved to <code>model_config = ConfigDict(...)</code>. <code>TypeAdapter</code> validates arbitrary types. Strict mode is available, and some v1 coercions changed (e.g. numbers to str are no longer coerced by default). <code>model_validate_json</code> avoids a separate <code>json.loads</code> pass. <code>bump-pydantic</code> helps migrate, and <code>pydantic.v1</code> is available as a shim.</p></div>
+    </details>
+
+    <details class="qa"><summary>Explain the GIL and its implications for an AI backend. Is it going away? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>The GIL allows one thread to execute Python bytecode at a time per interpreter. It's released during blocking I/O and by native extensions that opt out. So threads and asyncio scale I/O-bound LLM orchestration fine, while pure-Python CPU work (chunking, parsing) needs processes. Native libraries like numpy, tokenizers and torch already run in parallel because they drop the GIL. PEP 703 free-threading shipped as an experimental build in 3.13 and is officially supported but non-default in 3.14 (PEP 779), with single-thread overhead down to roughly 5–10%. Default-on depends on C-extension readiness and has no date. The GIL never made user code thread-safe: compound operations still need locks.</p></div>
+    </details>
+
+    <details class="qa"><summary>Your service's memory grows steadily until OOM-killed. How do you investigate? <span class="tag senior">Scenario</span></summary>
+      <div class="answer"><ul>
+        <li>Confirm it is a leak and not allocator retention: does memory plateau, or grow linearly with request count?</li>
+        <li>Take <code>tracemalloc</code> snapshots N requests apart and diff with <code>compare_to(..., "lineno")</code>, or run <code>memray</code> for native allocations.</li>
+        <li>Usual suspects: per-session chat history in a global dict with no TTL, <code>lru_cache</code> without <code>maxsize</code> or on methods, accumulated stream buffers, tasks that never complete (or a growing set of pending tasks), clients created per request and never closed, large objects captured in closures or tracebacks.</li>
+        <li>Fixes: move state to Redis with a TTL, bound caches, stream instead of buffering, close resources with context managers, and recycle workers (<code>--max-requests</code>) as a safety net.</li>
+      </ul></div>
+    </details>
+
+    <details class="qa"><summary>Write (verbally) a retry decorator that works for both sync and async functions. <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>A decorator factory takes <code>attempts</code>, a <code>base</code> delay and <code>exceptions</code>. Inside, check <code>inspect.iscoroutinefunction(fn)</code>. If it's async, return an <code>async def</code> wrapper that loops attempts, <code>await</code>s the call, catches only the listed exceptions, and <code>await asyncio.sleep(base * 2**i * jitter)</code>. Otherwise return a sync wrapper using <code>time.sleep</code>. Both use <code>functools.wraps</code> and re-raise on the last attempt. Never catch <code>CancelledError</code>/<code>BaseException</code>, and use <code>ParamSpec</code> to preserve typing. In production I'd use <code>tenacity</code>, which already handles both cases.</p></div>
+    </details>
+
+    <details class="qa"><summary>Why use async context managers for LLM / HTTP clients, and where do you create them in FastAPI? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>Clients hold connection pools, TLS sessions and file descriptors. <code>async with</code> guarantees <code>aclose()</code> on success, error or cancellation. In FastAPI I create long-lived clients once in the <code>lifespan</code> async context manager, store them on <code>app.state</code>, expose them via <code>Depends</code>, and close them at shutdown. Per-request clients destroy pooling, add TLS handshakes and leak sockets under load. For a dynamic set of resources (e.g. several MCP tool sessions) use <code>AsyncExitStack</code>.</p></div>
+    </details>
+
+    <details class="qa"><summary>How do you unit-test code that streams from an LLM? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>Hide the LLM behind an interface and inject a fake via <code>app.dependency_overrides</code> or a constructor. The fake is a real async generator that yields scripted chunks, including an exception mid-stream. Run tests with pytest-asyncio or <code>@pytest.mark.anyio</code>. Call the endpoint through <code>httpx.AsyncClient(transport=ASGITransport(app=app))</code> and assert SSE framing, order and the final <code>done</code> event. Assert the fake's <code>close()</code> was called when the consumer stops early. For HTTP-level behaviour (retries on 429, timeouts) use <code>respx</code> with <code>side_effect</code> sequences. Snapshot the rendered prompt with syrupy so prompt changes get reviewed. Quality checks belong in a separate eval suite, not in unit tests.</p></div>
+    </details>
+
+    <details class="qa"><summary>pytest-asyncio vs the AnyIO pytest plugin? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>Both run <code>async def</code> tests. pytest-asyncio is asyncio-only. Use <code>@pytest.mark.asyncio</code> or <code>asyncio_mode=auto</code>; in 1.x the <code>event_loop</code> fixture is gone and loop sharing is controlled with <code>loop_scope</code>. The AnyIO plugin comes with anyio (already a FastAPI/Starlette dependency). Use <code>@pytest.mark.anyio</code> with an <code>anyio_backend</code> fixture, and it can also run tests under trio. For FastAPI projects either works. Pick one per repo and keep loop scopes consistent with your async fixtures, since a session-scoped client used from a function-scoped loop is a classic "attached to a different loop" error.</p></div>
+    </details>
+
+    <details class="qa"><summary>Your agent endpoint hangs forever on some requests in production. What safeguards should exist? <span class="tag senior">Scenario</span></summary>
+      <div class="answer"><ul>
+        <li>Timeouts at every layer: httpx connect/read timeouts, a per-LLM-call <code>asyncio.timeout</code>, an overall request deadline (<code>asyncio.timeout_at</code> passed down), and gateway or LB timeouts set slightly above it.</li>
+        <li>Bounded loops: a maximum number of agent steps or tool calls and a token budget, with a graceful "couldn't complete" response.</li>
+        <li>Cancellation propagates: no swallowed <code>CancelledError</code>, and the disconnect check before each step.</li>
+        <li>Observability: trace each step (OpenTelemetry/Langfuse), alert on long spans, and use <code>py-spy dump</code> or 3.14 <code>python -m asyncio pstree</code> to see where tasks are stuck.</li>
+        <li>Isolation: run long jobs in a queue with a heartbeat, not inside the request.</li>
+      </ul></div>
+    </details>
+
+    <details class="qa"><summary>Race two LLM providers and take the faster answer — any pitfalls? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>Use <code>asyncio.wait({a, b}, return_when=FIRST_COMPLETED)</code>, then cancel the pending task. Better, hedge: start the second request only if the first hasn't returned by the p95 latency. Pitfalls:</p><ul><li>You pay for both requests unless the loser is cancelled early.</li><li>The first <em>completed</em> may be an exception, so check it and fall back to the other.</li><li>Outputs differ in style and format across models, so validate both with the same schema.</li><li>Rate-limit budgets are consumed twice.</li><li>Cancelled tasks must clean up their streams.</li></ul><p>Hedging cuts tail latency substantially at a small cost increase when it only triggers on slow requests.</p></div>
+    </details>
+  </section>
+
+  <section>
+    <h2>Last-minute cheat sheet</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Fact</th><th>Value / name</th></tr></thead>
+      <tbody>
+        <tr><td>Structured concurrency</td><td><code>asyncio.TaskGroup</code> + <code>except*</code> (3.11+)</td></tr>
+        <tr><td>Block timeout</td><td><code>async with asyncio.timeout(s)</code> / <code>timeout_at</code> (3.11+), raises <code>TimeoutError</code></td></tr>
+        <tr><td><code>to_thread</code></td><td>3.9+. Default executor threads = <code>min(32, os.cpu_count()+4)</code></td></tr>
+        <tr><td>GIL switch interval</td><td>5 ms (<code>sys.getswitchinterval()</code>)</td></tr>
+        <tr><td>Slow-callback warning</td><td>debug mode, <code>slow_callback_duration</code> = 0.1 s</td></tr>
+        <tr><td>FastAPI sync threadpool</td><td>AnyIO limiter, 40 tokens by default</td></tr>
+        <tr><td>Windows default loop</td><td><code>ProactorEventLoop</code> (since 3.8)</td></tr>
+        <tr><td>Eager tasks</td><td><code>asyncio.eager_task_factory</code> (3.12)</td></tr>
+        <tr><td>Task introspection CLI</td><td><code>python -m asyncio ps|pstree PID</code> (3.14)</td></tr>
+        <tr><td>Process start method</td><td>Linux default <code>forkserver</code> since 3.14. <code>spawn</code> on macOS/Windows.</td></tr>
+        <tr><td>Free-threading</td><td>PEP 703. 3.13 experimental (<code>3.13t</code>), 3.14 supported but optional (PEP 779). <code>sys._is_gil_enabled()</code></td></tr>
+        <tr><td>SSE</td><td><code>text/event-stream</code>, <code>data: ...\n\n</code>, fields <code>event/id/retry</code>, <code>: ping</code>, <code>X-Accel-Buffering: no</code></td></tr>
+        <tr><td>Disconnect</td><td>Generator gets <code>CancelledError</code>. <code>await request.is_disconnected()</code>. Close upstream in <code>finally</code>.</td></tr>
+        <tr><td>Startup/shutdown</td><td>FastAPI <code>lifespan</code> async context manager (not <code>on_event</code>)</td></tr>
+        <tr><td>Pydantic v2 core</td><td><code>model_validate(_json)</code>, <code>model_dump(_json)</code>, <code>model_json_schema</code>, <code>field_validator</code>, <code>model_validator</code>, <code>ConfigDict</code>, <code>TypeAdapter</code></td></tr>
+        <tr><td>Partial JSON</td><td><code>pydantic_core.from_json(s, allow_partial=True)</code></td></tr>
+        <tr><td>Retry policy</td><td>Retry 408/429/5xx/timeouts. Exponential backoff + jitter. Honour <code>Retry-After</code>. SDK default <code>max_retries=2</code>.</td></tr>
+        <tr><td>Rate vs concurrency</td><td>Semaphore = in-flight cap. Token bucket (<code>aiolimiter</code>) = RPM/TPM.</td></tr>
+        <tr><td>Task GC gotcha</td><td>Loop holds weak refs to tasks, so keep strong references</td></tr>
+        <tr><td>Async test tools</td><td><code>pytest-asyncio</code> (1.x, <code>loop_scope</code>), <code>@pytest.mark.anyio</code>, <code>AsyncMock</code>, <code>respx</code>, <code>ASGITransport</code>, <code>dependency_overrides</code>, syrupy / inline-snapshot, vcrpy</td></tr>
+        <tr><td>Memory tools</td><td><code>tracemalloc</code>, <code>memray</code>, <code>py-spy</code>, <code>gc.freeze()</code>, <code>--max-requests</code></td></tr>
+      </tbody>
+    </table></div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"An LLM backend is an I/O-bound streaming system. I keep the event loop non-blocking, bound concurrency and rate separately, put timeouts and cancellation everywhere, validate every model output with Pydantic, and test with fakes plus snapshots, keeping quality in a separate eval suite."</p></div>
+  </section>
+</main>
+</div>
+<script src="assets/app.js"></script>
+</body>
+</html>

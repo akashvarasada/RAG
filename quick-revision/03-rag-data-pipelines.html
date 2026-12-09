@@ -1,0 +1,632 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3. RAG &amp; Data Pipelines — Quick Revision</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-title="3. RAG &amp; Data Pipelines">
+<div class="layout">
+<aside class="sidebar"></aside>
+<main>
+  <h1>RAG &amp; Data Pipelines</h1>
+  <p class="subtitle">Ingestion and parsing, crawling, chunking, embeddings, similarity metrics, vector databases, ANN indexes, filtering, multi-tenancy, hybrid search, reranking, and how RAG fails in production.</p>
+
+  <div class="tldr">
+    <h3>TL;DR — 60-second recap</h3>
+    <ul>
+      <li><b>Garbage in, garbage out:</b> most RAG quality problems come from parsing and chunking, not from the LLM. Use layout-aware parsers (Docling, LlamaParse, Unstructured hi_res, Azure Document Intelligence) for PDFs that have tables or multiple columns.</li>
+      <li><b>Chunking:</b> start with recursive splitting at ~300–800 tokens and 10–20% overlap. Use parent-child chunking (embed small chunks, return the larger parent) when precision and context both matter. Contextual retrieval and late chunking fix chunks that lose their context.</li>
+      <li><b>Bi-encoder</b> (embed query and doc separately, then ANN search) for recall at scale. <b>Cross-encoder</b> (score each query+doc pair jointly) for precision on the top 20–100. Retrieve wide, rerank narrow.</li>
+      <li><b>Metrics:</b> on L2-normalised vectors, cosine = dot product, and squared Euclidean = 2 − 2·cos, so all three give the <i>same ranking</i>. Use the metric the embedding model was trained with.</li>
+      <li><b>HNSW:</b> a graph index that is fast and gets high recall, but uses a lot of RAM. Tune with M (links per node), efConstruction (build quality) and efSearch (recall vs latency at query time).</li>
+      <li><b>IVF:</b> k-means clusters, controlled by nlist (number of clusters) and nprobe (clusters searched per query). <b>PQ:</b> compresses vectors, e.g. 768-d float32 is 3,072 B and PQ with m=96 brings it to 96 B (32×), at some cost to recall.</li>
+      <li><b>Filtering:</b> post-filtering can return fewer than k results. Pre-filtering or filter-aware traversal is correct but can be slower when filters are very selective. Index the fields you filter on.</li>
+      <li><b>Multi-tenancy:</b> namespace, partition or collection per tenant gives hard isolation. A shared index with a mandatory tenant_id filter is cheaper but one bug from a data leak. Enforce the filter on the server side, never trust the client.</li>
+      <li><b>Hybrid search:</b> dense (semantics) + BM25 sparse (exact terms, IDs, acronyms), fused with <b>RRF</b>: score = Σ 1/(k + rank), k = 60. This is the default in Azure AI Search, and Milvus, Elastic, OpenSearch and Weaviate support it.</li>
+      <li><b>Vector DB choice:</b> FAISS is a library, not a database. Chroma for prototypes. Pinecone for managed serverless. Milvus for very large self-hosted deployments. Weaviate for native multi-tenancy and hybrid search. Azure AI Search for Microsoft shops (hybrid + semantic ranker + security trimming). pgvector if you already run Postgres.</li>
+      <li><b>Evaluate retrieval separately</b> from generation (recall@k, MRR, nDCG, context precision), and keep a golden set of 50–200 queries.</li>
+    </ul>
+  </div>
+
+  <section>
+    <h2>End-to-end pipeline</h2>
+    <p>A RAG system has two pipelines. The <b>offline/indexing</b> pipeline is batch or streaming ETL that turns sources into searchable chunks. The <b>online/query</b> pipeline runs within a latency budget and turns a question into a grounded answer.</p>
+    <div class="flow">OFFLINE / INDEXING
+ Sources (S3, SharePoint, Confluence, web, DBs)
+   │  connectors / crawler (incremental: ETag, lastmod, content hash)
+   ▼
+ Parse ──► layout-aware extraction (text, tables→Markdown/HTML, figures→captions, OCR)
+   │
+   ▼
+ Clean &amp; enrich ──► dedup (SHA-256 / MinHash), strip boilerplate, PII redaction,
+   │                  metadata (source, title, section path, page, ACL groups, tenant_id, updated_at)
+   ▼
+ Chunk ──► recursive / semantic / parent-child  (+ optional contextual header)
+   │
+   ▼
+ Embed ──► bi-encoder (batch, GPU), dense vector  [+ sparse vector: BM25 / SPLADE / bge-m3]
+   │
+   ▼
+ Upsert ──► vector DB / search index  (id = hash(doc_id, chunk_no), version, ACL fields)
+
+ONLINE / QUERY
+ User query ──► auth (tenant, groups) ──► query rewrite / HyDE / multi-query (optional)
+   │
+   ├──► dense ANN top-50  ─┐
+   │                       ├──► RRF fusion ──► cross-encoder rerank top-50 → top-5
+   └──► BM25 top-50  ──────┘        ▲ filters: tenant_id AND acl IN user.groups AND date
+   │
+   ▼
+ Prompt = system + retrieved chunks (with citations) + question ──► LLM ──► answer + sources
+   │
+   ▼
+ Logging / tracing ──► eval (recall@k, faithfulness, answer relevance) ──► feedback loop</div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"I treat RAG as a search problem first and a generation problem second. I measure retrieval recall@k on a golden set before I touch the prompt. In my experience most fixes come from parsing, chunking, hybrid search and reranking, not from swapping the LLM."</p></div>
+  </section>
+
+  <section>
+    <h2>Document Ingestion &amp; Parsing</h2>
+    <p><b>The problem:</b> PDFs are drawing instructions, not documents. Naive extraction (pypdf, pdfminer) loses reading order across columns, flattens tables into a soup of numbers, drops headers/sections, and ignores images and scanned pages. <b>Layout-aware</b> parsers run a layout-detection model (on DocLayNet-style classes: title, section header, text, table, figure, caption, list, page header/footer), recover reading order, reconstruct table structure, and emit structured Markdown/JSON.</p>
+
+    <h3>How layout-aware parsing works</h3>
+    <ol>
+      <li><b>Page rasterisation + text layer:</b> use the embedded text if present. Run OCR (Tesseract, EasyOCR, RapidOCR, cloud OCR) on scanned pages.</li>
+      <li><b>Layout detection:</b> an object-detection model draws bounding boxes and assigns classes.</li>
+      <li><b>Reading order:</b> order the boxes across columns, sidebars and footnotes.</li>
+      <li><b>Table structure recognition:</b> recover rows, columns and spanning cells (e.g. Docling's TableFormer), then output Markdown or HTML. Use HTML for merged cells.</li>
+      <li><b>Figures:</b> either crop them and caption with a VLM, or keep the image for multimodal embeddings.</li>
+      <li><b>Output:</b> a hierarchical document (headings → sections) with page and bbox provenance, so you can cite and highlight sources.</li>
+    </ol>
+
+    <h3>Parser comparison</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Tool</th><th>Type / licence</th><th>Strengths</th><th>Weaknesses</th><th>Use when</th></tr></thead>
+      <tbody>
+        <tr><td><b>Docling</b> (IBM / LF AI)</td><td>OSS Python, MIT, runs locally</td><td>Layout model + TableFormer, good reading order, many formats (PDF, DOCX, PPTX, XLSX, HTML, images, audio). Exports a lossless <code>DoclingDocument</code> to Markdown/JSON/HTML. Has a <code>HybridChunker</code>, an optional VLM pipeline (SmolDocling / Granite-Docling), and LangChain/LlamaIndex integrations.</td><td>CPU throughput is modest (use a GPU for volume). Very complex forms may still need tuning.</td><td>You need on-prem or air-gapped processing, good tables, and no per-page cost. A strong default in 2025–26.</td></tr>
+        <tr><td><b>LlamaParse</b> (LlamaIndex)</td><td>Managed SaaS (LlamaCloud), credit-priced per page</td><td>Very good on hard PDFs, tables, charts and slides. LLM/VLM-backed modes, natural-language parsing instructions, Markdown/JSON output.</td><td>Data leaves your environment, cost scales with pages, some vendor lock-in.</td><td>Hard documents (financial reports, scientific papers), a small team, and cloud processing is acceptable.</td></tr>
+        <tr><td><b>MarkItDown</b> (Microsoft)</td><td>OSS Python, MIT, lightweight</td><td>Converts PDF, DOCX, PPTX, XLSX, HTML, CSV, JSON, EPUB, ZIP and images to LLM-friendly Markdown. Optional LLM image captioning and an Azure Document Intelligence plugin. Ships an MCP server.</td><td>For PDFs it is basically text extraction with <i>no layout model</i>. Weak on multi-column pages, complex tables and scans unless you add Document Intelligence.</td><td>Office docs and simple PDFs at high volume, when you want quick Markdown for agents.</td></tr>
+        <tr><td><b>Unstructured</b></td><td>OSS library (Apache-2.0) + paid platform/API</td><td><code>partition()</code> auto-detects 20+ file types. Returns typed elements (Title, NarrativeText, Table, ListItem, Image) with metadata. Strategies: <code>fast</code>, <code>hi_res</code> (layout model), <code>ocr_only</code>, <code>auto</code>. Includes <code>chunk_by_title</code> and many source/destination connectors.</td><td>hi_res is slow and has heavy dependencies (detectron/yolox, tesseract, poppler). The best models are in the paid tier.</td><td>A heterogeneous enterprise corpus where you want element-level metadata and ETL connectors.</td></tr>
+        <tr><td>Azure AI Document Intelligence</td><td>Managed (prebuilt-layout model)</td><td>Strong OCR and tables, Markdown output, paragraph roles, figures, key-value pairs. Integrates with Azure AI Search skillsets.</td><td>Per-page cost, Azure-only.</td><td>Azure stack, scanned or handwritten documents, forms.</td></tr>
+        <tr><td>Others</td><td colspan="4">PyMuPDF4LLM (fast, good for digital PDFs), Marker (OSS, PDF→Markdown, GPU), AWS Textract, Google Document AI, Mistral OCR, and plain VLMs (GPT-4o/Claude/Gemini, page image → Markdown). ColPali/ColQwen skip parsing entirely by embedding page images (multi-vector late interaction).</td></tr>
+      </tbody>
+    </table></div>
+
+    <pre><code class="language-python">from docling.document_converter import DocumentConverter
+from docling.chunking import HybridChunker
+
+conv = DocumentConverter()                       # layout model + TableFormer by default
+result = conv.convert("annual_report.pdf")
+doc = result.document
+md = doc.export_to_markdown()                    # tables rendered as Markdown
+
+chunker = HybridChunker(tokenizer="BAAI/bge-small-en-v1.5", max_tokens=512)
+for ch in chunker.chunk(dl_doc=doc):
+    text = chunker.contextualize(ch)             # prepends heading path to chunk text
+    meta = {"headings": ch.meta.headings,
+            "pages": sorted({p.page_no for it in ch.meta.doc_items for p in it.prov})}</code></pre>
+
+    <pre><code class="language-python">from unstructured.partition.auto import partition
+from unstructured.chunking.title import chunk_by_title
+
+elements = partition(filename="contract.pdf", strategy="hi_res",
+                     infer_table_structure=True)  # Table elements get metadata.text_as_html
+chunks = chunk_by_title(elements, max_characters=2000, overlap=200)</code></pre>
+
+    <h3>Tables, images and multimodal content</h3>
+    <ul>
+      <li><b>Tables:</b> keep each table whole in one chunk if possible. Repeat the header row when you split a long table. Store HTML or Markdown plus an LLM-generated summary. Embed the <i>summary</i> and return the <i>full table</i> (multi-vector / parent-child). For numeric questions, consider loading tables into SQL and routing to text-to-SQL.</li>
+      <li><b>Images and charts:</b> caption them with a VLM, embed the caption, and keep a link to the image so a multimodal LLM can read it at answer time. The alternative is multimodal embeddings (CLIP/SigLIP, Cohere Embed v4, Voyage multimodal) or ColPali-style page-image retrieval.</li>
+      <li><b>Slides:</b> one slide per chunk, and include the speaker notes.</li>
+      <li><b>Provenance:</b> always keep page number, bbox and section path for citations and UI highlighting.</li>
+    </ul>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Page headers and footers ("Confidential — Page 12 of 80") repeated in every chunk create near-duplicate noise and skew both BM25 and embeddings. Strip them; layout models label them as page-header and page-footer. Also check for scanned PDFs that have an <i>invisible, bad OCR text layer</i>. Force OCR when the extracted text quality is low.</p></div>
+
+    <h3>Automated web crawling</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Tool</th><th>What it is</th><th>Use when</th></tr></thead>
+      <tbody>
+        <tr><td><b>Crawl4AI</b></td><td>OSS (Apache-2.0), async Python, Playwright headless browser. Outputs LLM-ready Markdown ("fit markdown" with boilerplate pruning). Supports deep-crawl strategies (BFS/DFS/best-first), CSS/XPath/LLM extraction, and session/JS handling.</td><td>Self-hosted crawling of JS-heavy sites straight into RAG.</td></tr>
+        <tr><td><b>Firecrawl</b></td><td>API (hosted, with an AGPL open-source core). Endpoints: <code>scrape</code>, <code>crawl</code>, <code>map</code> (URL discovery), <code>extract</code>/JSON mode, search. Handles JS, proxies and anti-bot, and returns clean Markdown.</td><td>You want the least engineering effort and are fine with a managed service and per-page cost.</td></tr>
+        <tr><td><b>Scrapy</b></td><td>Mature Python crawling framework: spiders, pipelines, middlewares, <code>ROBOTSTXT_OBEY</code>, AutoThrottle, HTTP cache, sitemaps. Add scrapy-playwright for JS.</td><td>Large-scale, long-running and highly customised crawls where you need full control.</td></tr>
+      </tbody>
+    </table></div>
+    <dl class="kv">
+      <dt>robots.txt and politeness</dt><dd>Respect <code>robots.txt</code> (Scrapy: <code>ROBOTSTXT_OBEY = True</code>) and <code>Crawl-delay</code>. Rate-limit per domain, send an identifiable User-Agent, and honour site ToS and copyright. Some sites now publish <code>llms.txt</code>, and AI-crawler opt-outs are increasingly common.</dd>
+      <dt>Incremental re-crawl</dt><dd>Use sitemap <code>&lt;lastmod&gt;</code> and conditional GETs (<code>If-None-Match</code> with the ETag, <code>If-Modified-Since</code> → 304). Store a hash of the normalised content and re-embed only when the hash changes. Re-crawl hot pages often and cold pages rarely. Delete or tombstone chunks for pages that now return 404/410.</dd>
+      <dt>Dedup</dt><dd>URL canonicalisation (lower-case host, strip tracking params like utm_*, respect <code>rel=canonical</code>, trailing slash). Exact dedup with SHA-256 of normalised text. Near-dup detection with MinHash + LSH (Jaccard on shingles) or SimHash. Also dedup at chunk level, so boilerplate chunks don't crowd out the top-k.</dd>
+      <dt>Boilerplate removal</dt><dd>Strip nav, footer and cookie banners (Crawl4AI pruning filter, trafilatura, readability). Keep title, h1–h3 path and URL as metadata.</dd>
+    </dl>
+    <div class="callout tip"><span class="label">Tip</span><p>Make upserts idempotent with deterministic chunk IDs such as <code>sha1(doc_id + chunk_index + version)</code>. When a document changes, delete all chunks with that <code>doc_id</code> and then insert the new ones. Otherwise stale chunks with shifted indexes remain and the system returns outdated answers.</p></div>
+  </section>
+
+  <section>
+    <h2>Chunking Strategies</h2>
+    <p>Chunking trades <b>precision</b> against <b>context</b>. Small chunks give sharp embeddings and precise matches but lose surrounding context. Large chunks keep context, but their embeddings average many topics together, they waste prompt tokens, and they may exceed the embedding model's max sequence length, which <i>silently truncates</i> them.</p>
+
+    <div class="table-wrap"><table>
+      <thead><tr><th>Strategy</th><th>How it works</th><th>Pros</th><th>Cons / when</th></tr></thead>
+      <tbody>
+        <tr><td><b>Fixed-size</b> (token/char)</td><td>Split every N tokens with overlap O.</td><td>Simple, predictable, fast.</td><td>Cuts sentences, tables and code mid-way. Fine as a baseline.</td></tr>
+        <tr><td><b>Recursive</b> (structure-aware)</td><td>Try separators in order (<code>\n\n</code> → <code>\n</code> → <code>. </code> → space) until the piece fits within N. Markdown/HTML/code-aware variants split on headings and functions.</td><td>Respects paragraphs. The best default.</td><td>Still blind to meaning.</td></tr>
+        <tr><td><b>Semantic</b></td><td>Embed each sentence and compute cosine distance between neighbours. Split where the distance exceeds a threshold (e.g. the 95th percentile).</td><td>Chunks are topically coherent.</td><td>Costs embedding calls at ingest, chunk sizes vary, and benchmark gains over recursive splitting are often small. Tune carefully.</td></tr>
+        <tr><td><b>Document-structure</b></td><td>Split by headings/sections (Docling HybridChunker, Unstructured chunk_by_title), and prepend the heading path.</td><td>Matches how authors organise content.</td><td>Needs good parsing.</td></tr>
+        <tr><td><b>Parent-child</b> (small-to-big)</td><td>Index small child chunks (~100–300 tokens) for matching. On a hit, return the parent (~1–2k tokens, or the whole section).</td><td>Precise matching and rich context.</td><td>Needs a parent docstore and dedup of parents. LangChain <code>ParentDocumentRetriever</code>, LlamaIndex <code>AutoMergingRetriever</code>.</td></tr>
+        <tr><td>Sentence-window</td><td>Embed single sentences and return ±k surrounding sentences.</td><td>Very precise.</td><td>Many vectors.</td></tr>
+        <tr><td>Proposition / agentic</td><td>An LLM rewrites text into atomic, self-contained facts.</td><td>High precision.</td><td>Expensive ingest, and the LLM may introduce errors.</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>Rules of thumb</h3>
+    <ul>
+      <li><b>Size:</b> 256–512 tokens for fact lookup and FAQ. 512–1024 for narrative and technical docs. Stay below the embedding model's max length (MiniLM: 256 word pieces by default; bge-base/e5: 512; bge-m3 / jina-v3 / many API models: 8k).</li>
+      <li><b>Overlap:</b> 10–20% (e.g. 50–100 tokens on 512). More overlap mostly creates duplicates; it is not a substitute for structure-aware splitting.</li>
+      <li><b>Never split</b> tables, code blocks or list items mid-way. Prepend the title and section path to every chunk.</li>
+      <li><b>Tune empirically:</b> sweep chunk size × k on your golden set and measure recall@k and answer quality.</li>
+    </ul>
+
+    <h3>Contextual retrieval and late chunking</h3>
+    <dl class="kv">
+      <dt>Contextual retrieval (Anthropic, Sept 2024)</dt><dd>For each chunk, an LLM writes a 50–100 token blurb that situates it in the document ("This chunk is from ACME's Q2 2023 10-Q; revenue section…"). The blurb is prepended before embedding <i>and</i> before BM25 indexing. Anthropic reported failed retrievals dropping ~35% (contextual embeddings), ~49% (+ contextual BM25), and ~67% (+ reranking). Prompt caching of the full document keeps ingest cost down.</dd>
+      <dt>Late chunking (Jina, 2024)</dt><dd>Run the <i>whole document</i> (up to the model's long context, e.g. 8k) through the embedding transformer first, then mean-pool the token embeddings per chunk span. Each chunk vector is conditioned on the full document, which resolves pronouns and references such as "the city" → Berlin, with no LLM calls. Requires a long-context model that exposes token-level outputs.</dd>
+    </dl>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Chunks like "It increased 12% year over year" are useless once isolated, because the embedding has no subject. That is the core reason for parent-child chunking, header prepending, contextual retrieval and late chunking.</p></div>
+  </section>
+
+  <section>
+    <h2>Embeddings &amp; Bi-encoders</h2>
+    <p>A <b>bi-encoder</b> encodes the query and the document <i>independently</i> into fixed vectors with a shared (or dual) transformer plus pooling (mean or CLS). Relevance is a cheap vector similarity, so document vectors can be <b>precomputed and ANN-indexed</b>. Models are trained contrastively (InfoNCE with in-batch negatives and hard negatives) on query–passage pairs.</p>
+
+    <h3>Choosing an embedding model (late 2026)</h3>
+    <ul>
+      <li><b>Check MTEB / MMTEB retrieval scores</b>, and then test on <i>your</i> data, because leaderboard rank rarely transfers directly.</li>
+      <li><b>Open models:</b> BAAI bge (bge-m3: 1024-d, multilingual, 8k context, dense + sparse + multi-vector in one model), intfloat e5 / multilingual-e5, Alibaba gte, Qwen3-Embedding (2025, sizes 0.6B–8B, strong on MTEB), nomic-embed, jina-embeddings-v3/v4, all-MiniLM-L6-v2 (384-d, tiny, baseline only).</li>
+      <li><b>API models:</b> OpenAI text-embedding-3-small (1536-d) / -large (3072-d) with a <code>dimensions</code> parameter (Matryoshka truncation), Cohere Embed v3/v4, Voyage, Google Gemini embedding, Azure OpenAI equivalents.</li>
+      <li><b>Factors:</b> language coverage, max tokens, dimension (affects storage and RAM), latency, licence, on-prem requirements, domain (code, legal, bio), and Matryoshka/quantization support (int8/binary).</li>
+    </ul>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Many models need <b>query/document prefixes</b> or instructions (e5: <code>"query: "</code>/<code>"passage: "</code>; bge v1.5 has an optional query instruction; Qwen3/instruct models take a task instruction on the query). Leaving them out quietly costs recall. Also, <b>changing the embedding model means re-embedding the whole corpus</b>, because vectors from different models are not comparable. Store the model name and version in metadata and plan a blue/green re-index.</p></div>
+
+    <pre><code class="language-python">from sentence_transformers import SentenceTransformer
+
+model = SentenceTransformer("BAAI/bge-small-en-v1.5")   # 384-d, max 512 tokens
+docs = ["HNSW is a graph-based ANN index.",
+        "BM25 is a sparse lexical ranking function.",
+        "Cross-encoders score query-document pairs jointly."]
+
+# normalize -&gt; cosine == dot product
+doc_emb = model.encode(docs, batch_size=64, normalize_embeddings=True,
+                       convert_to_tensor=True)
+q_emb = model.encode("Which index uses a graph?", normalize_embeddings=True,
+                     convert_to_tensor=True)
+
+scores = model.similarity(q_emb, doc_emb)[0]            # sentence-transformers &gt;= 3.0
+top = scores.topk(k=2)
+for s, i in zip(top.values, top.indices):
+    print(f"{s:.3f}  {docs[i]}")
+
+# brute-force search helper (fine up to ~100k vectors)
+from sentence_transformers import util
+hits = util.semantic_search(q_emb, doc_emb, top_k=2)[0]  # [{'corpus_id':0,'score':...}]</code></pre>
+    <div class="callout tip"><span class="label">Tip</span><p>sentence-transformers v5 (2025) added <code>SparseEncoder</code> (SPLADE-style learned sparse vectors) and <code>encode_query</code> / <code>encode_document</code>, which apply the model's prompts automatically. Use them when available.</p></div>
+  </section>
+
+  <section>
+    <h2>Vector Similarity Metrics</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Metric</th><th>Formula</th><th>Range / meaning</th><th>Notes</th></tr></thead>
+      <tbody>
+        <tr><td><b>Cosine similarity</b></td><td>a·b / (‖a‖‖b‖)</td><td>[−1, 1], higher = more similar. Ignores magnitude.</td><td>Default for most text embeddings.</td></tr>
+        <tr><td><b>Dot product (inner product)</b></td><td>a·b = Σ aᵢbᵢ</td><td>Unbounded, higher = more similar. Rewards magnitude.</td><td>Fastest. Required for some models trained with un-normalised vectors and for sparse-dense hybrid scoring (Pinecone hybrid needs <code>dotproduct</code>).</td></tr>
+        <tr><td><b>Euclidean (L2)</b></td><td>‖a − b‖ = √Σ(aᵢ−bᵢ)²</td><td>[0, ∞), lower = more similar.</td><td>Common in image/classic ML. FAISS <code>IndexFlatL2</code> is the default flat index.</td></tr>
+      </tbody>
+    </table></div>
+    <h3>When they are equivalent</h3>
+    <div class="flow">If ‖a‖ = ‖b‖ = 1 (L2-normalised):
+   cosine(a,b) = a·b                                  → cosine ≡ dot product
+   ‖a − b‖² = ‖a‖² + ‖b‖² − 2a·b = 2 − 2·cos(a,b)       → Euclidean is a monotone function of cosine
+
+ ⇒ All three produce the SAME nearest-neighbour ranking on normalised vectors.
+ ⇒ Normalise once at ingest + query time, then use inner product (cheapest).</div>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Using dot product on <i>un-normalised</i> vectors biases results towards long or high-norm vectors, which are often long or generic chunks. Make sure the index metric matches the model's training objective. Also, cosine <i>distance</i> = 1 − cosine similarity: check whether your DB returns distance or similarity before you apply score thresholds. Absolute similarity values are model-specific, so don't hard-code a threshold like 0.8 across models.</p></div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"On L2-normalised embeddings cosine, dot product and Euclidean give the same ranking, because ‖a−b‖² = 2 − 2cos. So I normalise once and use inner product, which is the cheapest. The only real rule is to match the metric the model was trained with."</p></div>
+  </section>
+
+  <section>
+    <h2>Bi-encoder vs Cross-encoder Reranking</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th></th><th>Bi-encoder</th><th>Cross-encoder</th></tr></thead>
+      <tbody>
+        <tr><td>Input</td><td>Query and doc encoded separately</td><td><code>[CLS] query [SEP] doc [SEP]</code> encoded together, with full cross-attention</td></tr>
+        <tr><td>Output</td><td>Vectors, compared by cosine/dot product</td><td>A single relevance score (logit)</td></tr>
+        <tr><td>Precompute docs?</td><td>Yes, enables ANN over millions or billions</td><td>No, every pair is computed at query time</td></tr>
+        <tr><td>Cost per query</td><td>1 encoder pass + ANN (~ms)</td><td>N forward passes (N = candidates). Batch on GPU.</td></tr>
+        <tr><td>Accuracy</td><td>Good recall, coarser ranking</td><td>Noticeably better precision and ordering</td></tr>
+        <tr><td>Role</td><td>Stage 1: candidate generation (top 50–200)</td><td>Stage 2: rerank to top 3–10</td></tr>
+        <tr><td>Examples</td><td>bge, e5, gte, OpenAI/Cohere embeddings</td><td>cross-encoder/ms-marco-MiniLM-L-6-v2, BAAI/bge-reranker-v2-m3, mxbai-rerank, Jina reranker, Cohere Rerank 3.5, Voyage rerank, Azure AI Search semantic ranker</td></tr>
+      </tbody>
+    </table></div>
+    <p><b>Middle ground: late interaction (ColBERT / ColBERTv2, ColPali).</b> Store one vector per token and score with MaxSim: Σ over query tokens of the max similarity to any doc token. Quality is close to a cross-encoder while doc representations can still be precomputed, at the cost of much more storage. LLM-based rerankers (listwise or pointwise prompting) are the most flexible option and also the slowest and most expensive.</p>
+
+    <pre><code class="language-python">from sentence_transformers import CrossEncoder
+
+reranker = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2", max_length=512)
+
+query = "How do I tune HNSW recall?"
+candidates = [c["text"] for c in first_stage_hits]          # e.g. top-50 from hybrid search
+
+scores = reranker.predict([(query, d) for d in candidates], batch_size=32)
+ranked = sorted(zip(candidates, scores), key=lambda x: x[1], reverse=True)[:5]
+
+# or the convenience API:
+top5 = reranker.rank(query, candidates, top_k=5, return_documents=True)
+# -&gt; [{'corpus_id': 3, 'score': 8.1, 'text': '...'}, ...]</code></pre>
+    <div class="callout tip"><span class="label">Tip</span><p>Rerank latency grows linearly with candidates × length. Typical budget: 20–100 candidates truncated to 256–512 tokens. A MiniLM-L6 cross-encoder on GPU handles that in tens of ms, while large rerankers or API rerankers take 100–300 ms+. Cross-encoder scores are logits, not probabilities, so calibrate them before using them as thresholds (or apply a sigmoid).</p></div>
+  </section>
+
+  <section>
+    <h2>ANN Index Types: HNSW, IVF, PQ</h2>
+    <p>Exact (flat) k-NN costs O(N·d) per query. That works up to roughly 100k–1M vectors, especially on GPU. Beyond that you need <b>approximate nearest neighbour</b> (ANN) search, which trades a little recall for orders-of-magnitude speed. Always measure <b>recall@k against a flat baseline</b>.</p>
+
+    <h3>HNSW (Hierarchical Navigable Small World)</h3>
+    <p>A multi-layer proximity graph. The upper layers are sparse "express lanes" and layer 0 contains every node. A search greedily descends from the top entry point and then does a best-first beam search at layer 0. Query cost is roughly logarithmic.</p>
+    <dl class="kv">
+      <dt>M</dt><dd>Max neighbours per node per layer (layer 0 usually uses 2·M). Typical 16 (range 8–64). Higher M gives better recall on high-dim data but more memory and slower builds.</dd>
+      <dt>efConstruction</dt><dd>Candidate list size during build. Typical 100–400. Higher means a better graph and slower indexing, with no query-time cost.</dd>
+      <dt>efSearch (ef)</dt><dd>Candidate list size at query time. Must be ≥ k, typically 50–200. This is <b>the main runtime knob</b> for recall vs latency, and it can be changed per query.</dd>
+      <dt>Memory</dt><dd>≈ N × (d × 4 B + M × 2 × 4 B for links) plus overhead. 10M × 768-d float32 ≈ 30.7 GB of vectors + ~1.3 GB of graph (M=16). Everything sits in RAM, so this is HNSW's main cost.</dd>
+      <dt>Pros / cons</dt><dd>Excellent recall/latency, incremental inserts, no training. On the downside: RAM-heavy, deletes are tombstones (they degrade the graph until compaction or rebuild), and builds are slow at large scale.</dd>
+    </dl>
+
+    <h3>IVF (Inverted File index)</h3>
+    <p>Train k-means on a sample to get <code>nlist</code> centroids, and assign each vector to its nearest centroid's list. At query time, scan only the <code>nprobe</code> nearest lists.</p>
+    <dl class="kv">
+      <dt>nlist</dt><dd>Rule of thumb ≈ 4·√N to 16·√N (e.g. 1M vectors → 4k–16k lists). Needs training data (≈ 30–256 × nlist vectors).</dd>
+      <dt>nprobe</dt><dd>Lists searched per query, typically 1–10% of nlist (e.g. 8–128). Higher means better recall and more latency.</dd>
+      <dt>Pros / cons</dt><dd>Lower memory than HNSW, fast to build, and combines with PQ and SQ. Requires training, recall drops for vectors near cluster boundaries, and it needs re-training if the data distribution drifts a lot.</dd>
+    </dl>
+
+    <h3>PQ (Product Quantization) and other compression</h3>
+    <p>Split each d-dim vector into <code>m</code> sub-vectors and run k-means on each subspace with 2<sup>nbits</sup> centroids (usually 256 = 8 bits). Each vector is stored as m one-byte codes. Distances are computed with precomputed lookup tables (asymmetric distance computation, ADC).</p>
+    <div class="flow">PQ memory math (768-d, float32):
+   raw vector       = 768 × 4 B           = 3,072 B
+   PQ m=96, 8 bits  = 96 × 1 B            = 96 B    → 32× compression
+   PQ m=48, 8 bits  = 48 B                          → 64× compression
+
+   1M vectors : raw ≈ 3.07 GB   →  PQ96 ≈ 96 MB   (+ codebooks: m × 256 × (d/m) × 4 B ≈ 0.8 MB)
+   100M vectors: raw ≈ 307 GB   →  PQ96 ≈ 9.6 GB
+
+ Constraint: d must be divisible by m.  Recall drops → rerank top candidates with full-precision vectors.</div>
+    <ul>
+      <li><b>IVF-PQ</b> (FAISS <code>"IVF4096,PQ64"</code>, Milvus <code>IVF_PQ</code>) is the classic setup for billion-scale search on a memory budget.</li>
+      <li><b>Scalar quantization (SQ8 / int8):</b> 4× compression with small recall loss. <b>Binary quantization:</b> 32× compression with a Hamming-distance first pass, then rescoring. This works well with large-dim models. Azure AI Search, Qdrant, Weaviate, Milvus and pgvector (halfvec, bit) all support some form of it.</li>
+      <li><b>Disk-based:</b> DiskANN / Vamana (Milvus DISKANN, Azure Cosmos DB, pgvectorscale) keeps a graph on SSD and compressed vectors in RAM. <b>GPU:</b> CAGRA (cuVS) and FAISS GPU.</li>
+      <li><b>Matryoshka embeddings</b> let you truncate dimensions (e.g. 3072 → 512) for a coarse search and then rescore with the full vectors.</li>
+    </ul>
+
+    <pre><code class="language-python">import faiss, numpy as np
+
+d = 384
+xb = np.random.rand(200_000, d).astype("float32")
+faiss.normalize_L2(xb)                       # in-place; now inner product == cosine
+
+# 1) exact baseline
+flat = faiss.IndexFlatIP(d); flat.add(xb)
+
+# 2) HNSW (no training)
+hnsw = faiss.IndexHNSWFlat(d, 32, faiss.METRIC_INNER_PRODUCT)   # M=32
+hnsw.hnsw.efConstruction = 200
+hnsw.add(xb)
+hnsw.hnsw.efSearch = 64
+
+# 3) IVF-PQ (needs training)
+quant = faiss.IndexFlatIP(d)
+ivfpq = faiss.IndexIVFPQ(quant, d, 1024, 48, 8, faiss.METRIC_INNER_PRODUCT)  # nlist, m, nbits
+ivfpq.train(xb[:100_000]); ivfpq.add(xb)
+ivfpq.nprobe = 16
+
+xq = xb[:5].copy()
+D, I = hnsw.search(xq, 10)                   # scores, ids
+# keep your own id -&gt; metadata map (or IndexIDMap + add_with_ids); FAISS has no metadata store
+faiss.write_index(hnsw, "hnsw.faiss")</code></pre>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Index</th><th>Memory</th><th>Build</th><th>Query speed</th><th>Recall</th><th>Best for</th></tr></thead>
+      <tbody>
+        <tr><td>Flat</td><td>Full</td><td>None</td><td>Slow (linear)</td><td>100%</td><td>&lt;100k–1M vectors, ground truth, small tenant partitions</td></tr>
+        <tr><td>HNSW</td><td>Full + graph</td><td>Slow-ish</td><td>Very fast</td><td>Very high (0.95–0.99+)</td><td>Default for most production RAG</td></tr>
+        <tr><td>IVF-Flat</td><td>Full</td><td>Fast (training)</td><td>Fast</td><td>High (depends on nprobe)</td><td>Large corpora, GPU</td></tr>
+        <tr><td>IVF-PQ</td><td>Very low</td><td>Fast (training)</td><td>Fast</td><td>Medium (rescore to fix)</td><td>100M–1B+ vectors on a memory budget</td></tr>
+        <tr><td>DiskANN</td><td>Low RAM, SSD</td><td>Slow</td><td>Fast</td><td>High</td><td>Billion-scale with modest RAM</td></tr>
+      </tbody>
+    </table></div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"HNSW is my default. I tune efSearch for the recall/latency trade-off and set M and efConstruction at build time. Once the index no longer fits in RAM, I move to IVF-PQ, scalar/binary quantization or DiskANN, and add a full-precision rescoring step on the top candidates to recover recall. I always measure recall@10 against a flat index."</p></div>
+  </section>
+
+  <section>
+    <h2>Metadata Filtering</h2>
+    <p>Filters such as tenant, ACL, date, document type and language narrow the search space. <i>Where</i> the filter is applied relative to the ANN search determines both correctness and speed.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Approach</th><th>How</th><th>Pros</th><th>Cons</th></tr></thead>
+      <tbody>
+        <tr><td><b>Post-filtering</b></td><td>ANN top-k first, then drop results that don't match.</td><td>Simple, ANN speed is unaffected.</td><td>Can return <b>fewer than k results, or zero</b>, when the filter is selective. Over-fetching (k × 10) only partly helps.</td></tr>
+        <tr><td><b>Pre-filtering</b></td><td>Compute the allowed ID set (bitmap) first, then search only within it. Small sets are brute-forced, large ones use filter-aware ANN.</td><td>Correct: always k results when k exist.</td><td>A naive implementation is slow for mid-selectivity filters. Very selective filters can break HNSW graph connectivity.</td></tr>
+        <tr><td><b>Filter-aware traversal</b> (in-graph)</td><td>HNSW traversal skips nodes that fail the filter but still uses them for navigation (Qdrant filterable HNSW, Weaviate ACORN strategy, Milvus bitset, pgvector iterative scans ≥0.8).</td><td>Correct and fast in most cases.</td><td>DB-specific behaviour, and the planner may fall back to brute force.</td></tr>
+        <tr><td><b>Partitioning</b></td><td>Physically separate indexes per filter value (tenant, language).</td><td>Fastest and isolated.</td><td>Only for low-cardinality, always-present filters.</td></tr>
+      </tbody>
+    </table></div>
+    <ul>
+      <li>Azure AI Search: <code>vectorFilterMode</code> = <code>preFilter</code> (the default for new API versions) or <code>postFilter</code>. Filters use OData, e.g. <code>tenant_id eq 'acme' and search.in(group_ids, 'g1,g2')</code>. Fields must be <code>filterable</code>.</li>
+      <li>Pinecone: MongoDB-like syntax (<code>{"genre": {"$eq": "x"}, "year": {"$gte": 2020}}</code>). Chroma: <code>where=</code> and <code>where_document=</code>. Milvus: boolean expressions (<code>'tenant == "a" and year &gt; 2020'</code>), with scalar indexes on filtered fields.</li>
+    </ul>
+    <div class="callout warn"><span class="label">Gotcha</span><p>High-cardinality, highly selective filters (e.g. a single user_id among millions) on a big shared HNSW index are the worst case. Either partition by that key or make sure the DB switches to brute force over the filtered subset. Add payload/scalar indexes on filter fields, or filtering turns into a full scan.</p></div>
+  </section>
+
+  <section>
+    <h2>Multi-tenant Data Isolation</h2>
+    <p>The question is how strongly tenant A's data is separated from tenant B's, set against cost, number of tenants, and operational load.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Pattern</th><th>Isolation</th><th>Scale (tenants)</th><th>Cost / ops</th><th>Examples</th></tr></thead>
+      <tbody>
+        <tr><td><b>Separate DB / cluster / account per tenant</b></td><td>Strongest (network, keys, region)</td><td>Tens</td><td>Highest</td><td>Regulated enterprise customers, BYOK, data residency</td></tr>
+        <tr><td><b>Collection / index per tenant</b></td><td>Strong</td><td>Hundreds to low thousands (per-collection overhead)</td><td>High</td><td>Milvus/Qdrant collection, Azure AI Search index per tenant (service index limits apply)</td></tr>
+        <tr><td><b>Namespace / partition / shard per tenant</b></td><td>Strong logical isolation, queries are scoped by design</td><td>Thousands to millions</td><td>Medium-low</td><td>Pinecone namespaces, Milvus partition key, Weaviate native multi-tenancy, Qdrant tenant-keyed payload index</td></tr>
+        <tr><td><b>Shared index + tenant_id filter</b></td><td>Weakest: depends on application code</td><td>Unlimited</td><td>Lowest</td><td>Any DB, plus RLS in pgvector</td></tr>
+      </tbody>
+    </table></div>
+    <dl class="kv">
+      <dt>Pinecone</dt><dd><b>Namespaces</b> within an index. Each query targets exactly one namespace, so cross-tenant reads need a code path that deliberately names another tenant's namespace. On serverless, namespaces are cheap and you can delete a tenant by deleting its namespace.</dd>
+      <dt>Milvus</dt><dd>Levels: database → collection → partition. The <b>partition key</b> (<code>is_partition_key=True</code> on a tenant field) hashes tenants into partitions and scales to millions of tenants. Filter on that key to prune partitions. RBAC is available at database and collection level.</dd>
+      <dt>Weaviate</dt><dd><b>Native multi-tenancy</b> (<code>multi_tenancy_config</code> on a collection). Each tenant gets its own shard. Every request must specify a tenant, so you cannot query without one. Tenants can be ACTIVE (hot), INACTIVE (on disk), or OFFLOADED to S3 (cold) to save memory, which scales to very many mostly-idle tenants. Auto-tenant creation and activation are available.</dd>
+      <dt>Azure AI Search</dt><dd>Options are an index per tenant, a service per tenant, or a shared index with a <code>tenant_id</code> filter. <b>Security trimming:</b> store <code>group_ids</code> (collection, filterable) on each document and add <code>search.in(group_ids, '&lt;user groups from Entra token&gt;')</code> at query time on the server. Newer API versions (2025 preview) add native document-level permissions: Entra ACL/RBAC fields and ingestion of SharePoint/ADLS Gen2 ACLs, enforced via the user's token (<code>x-ms-query-source-authorization</code>). Check GA status.</dd>
+      <dt>pgvector + RLS</dt><dd>Postgres <b>Row-Level Security</b>: <code>CREATE POLICY tenant_iso ON chunks USING (tenant_id = current_setting('app.tenant_id')::uuid)</code>. The database enforces isolation even if the application forgets the WHERE clause. Combine with partial or partitioned indexes per big tenant.</dd>
+    </dl>
+    <pre><code class="language-python"># Weaviate v4 client: native multi-tenancy
+import weaviate
+from weaviate.classes.config import Configure
+from weaviate.classes.tenants import Tenant
+
+client = weaviate.connect_to_local()
+docs = client.collections.create(
+    "Docs", multi_tenancy_config=Configure.multi_tenancy(enabled=True,
+                                                        auto_tenant_creation=True))
+docs.tenants.create([Tenant(name="acme"), Tenant(name="globex")])
+
+acme = docs.with_tenant("acme")              # every op is scoped to one tenant shard
+acme.data.insert({"text": "ACME refund policy..."})
+res = acme.query.hybrid(query="refund policy", alpha=0.5, limit=5)</code></pre>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Never accept <code>tenant_id</code> or the ACL groups from the client request body. Derive them from the authenticated identity (JWT/Entra claims) on the server and inject the filter in a single retrieval layer that every caller goes through. Also isolate the <i>caches</i> (semantic cache, prompt cache keys), <i>logs/traces</i>, and <i>eval datasets</i> per tenant. Cache keys are a common source of leaks. ACLs change, so sync permission changes promptly, or re-check ACLs at query time against the source system for sensitive data.</p></div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"I choose the isolation tier based on the contract. Regulated or BYOK customers get a dedicated index or cluster. The long tail goes into namespaces, partition keys or Weaviate tenants. A plain shared index with a tenant filter is only acceptable if the filter is injected server-side from the identity token, ideally backed by RLS, and covered by automated cross-tenant leak tests."</p></div>
+  </section>
+
+  <section>
+    <h2>Hybrid Search (Dense + BM25 Sparse)</h2>
+    <p><b>Dense vectors</b> capture meaning (synonyms, paraphrases, cross-lingual matches) but miss exact tokens such as product codes, error IDs, names, acronyms and rare words. <b>BM25</b> (sparse lexical search) nails exact terms but misses paraphrases. Running both and fusing the results consistently beats either alone, often by several points of recall.</p>
+    <dl class="kv">
+      <dt>BM25</dt><dd>score(D,Q) = Σ IDF(q) · f(q,D)(k₁+1) / (f(q,D) + k₁(1 − b + b·|D|/avgdl)). Defaults: k₁ ≈ 1.2–2.0 and b ≈ 0.75. It is term-frequency saturation plus document-length normalisation.</dd>
+      <dt>Learned sparse</dt><dd>SPLADE and bge-m3 sparse output expand terms with learned weights, so you get lexical precision plus some semantics. They are stored as sparse vectors (Pinecone sparse-dense, Milvus <code>SPARSE_FLOAT_VECTOR</code>, Qdrant sparse, Elastic ELSER).</dd>
+    </dl>
+
+    <h3>Fusion: RRF vs weighted score</h3>
+    <div class="flow">Reciprocal Rank Fusion (Cormack et al., 2009):
+
+   RRF(d) = Σ_{r ∈ retrievers}  1 / (k + rank_r(d))        k = 60 (typical), rank starts at 1
+
+ • uses ranks only → no need to normalise incomparable scores (BM25 ~ 0–30, cosine ~ 0–1)
+ • docs found by both lists float to the top; a missing doc contributes 0 from that list
+ • weighted RRF: multiply each term by w_r to favour one retriever
+
+ Weighted / convex score fusion:  s = α·norm(dense) + (1−α)·norm(sparse)
+ • needs min-max or z-score normalisation; α tuned on eval set (Weaviate alpha, Pinecone alpha)</div>
+    <pre><code class="language-python">from collections import defaultdict
+
+def rrf(result_lists: list[list[str]], k: int = 60,
+        weights: list[float] | None = None, top_n: int = 10) -&gt; list[tuple[str, float]]:
+    """result_lists: ranked doc-id lists, best first (e.g. [dense_ids, bm25_ids])."""
+    weights = weights or [1.0] * len(result_lists)
+    scores: dict[str, float] = defaultdict(float)
+    for w, ids in zip(weights, result_lists):
+        for rank, doc_id in enumerate(ids, start=1):
+            scores[doc_id] += w / (k + rank)
+    return sorted(scores.items(), key=lambda x: x[1], reverse=True)[:top_n]
+
+dense = ["d3", "d1", "d7", "d2"]
+bm25  = ["d1", "d9", "d3"]
+print(rrf([dense, bm25]))   # d1 and d3 (in both lists) rank first</code></pre>
+    <ul>
+      <li><b>Azure AI Search:</b> send <code>search</code> (BM25) and <code>vectorQueries</code> in one request and they are fused with RRF. Optionally add the <b>semantic ranker</b> (an L2 cross-encoder rerank of the top 50) and set per-vector-query <code>weight</code>.</li>
+      <li><b>Weaviate:</b> <code>query.hybrid(alpha=...)</code> where alpha 1 = pure vector and 0 = pure BM25. Fusion is <code>relativeScoreFusion</code> (the default since 1.24) or <code>rankedFusion</code>.</li>
+      <li><b>Milvus ≥2.4:</b> multi-vector <code>hybrid_search</code> with <code>RRFRanker(k=60)</code> or <code>WeightedRanker</code>. Milvus 2.5 added built-in BM25 full-text search (a function that produces sparse vectors).</li>
+      <li><b>Pinecone:</b> sparse-dense vectors in a <code>dotproduct</code> index with client-side alpha scaling, or separate dense and sparse indexes fused in the application. <b>Elasticsearch/OpenSearch:</b> <code>rrf</code> retriever / hybrid query with a normalisation processor.</li>
+      <li><b>FAISS / Chroma:</b> no BM25 built in. Pair them with <code>rank_bm25</code>, Tantivy or Elastic and fuse in the application (LangChain <code>EnsembleRetriever</code> uses weighted RRF).</li>
+    </ul>
+    <div class="callout tip"><span class="label">Tip</span><p>A good production default is BM25 top-50 + dense top-50 → RRF → cross-encoder rerank → top 5–8 into the prompt. Each stage targets a different failure: lexical misses, semantic misses, and ordering.</p></div>
+  </section>
+
+  <section>
+    <h2>Vector Databases Compared</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th></th><th>FAISS</th><th>ChromaDB</th><th>Pinecone</th><th>Milvus / Zilliz</th><th>Weaviate</th><th>Azure AI Search</th></tr></thead>
+      <tbody>
+        <tr><td>What</td><td>C++/Python <b>library</b> (Meta)</td><td>OSS embedded / client-server DB, plus Chroma Cloud</td><td>Fully managed SaaS (serverless + pods/dedicated)</td><td>OSS distributed DB (LF AI), Zilliz Cloud is the managed version</td><td>OSS DB + Weaviate Cloud</td><td>Managed search service (BM25 + vector)</td></tr>
+        <tr><td>Indexes</td><td>Flat, HNSW, IVF, PQ, SQ, LSH, GPU (cuVS)</td><td>HNSW (embedded), SPANN-style in distributed/cloud versions</td><td>Proprietary (abstracted away)</td><td>FLAT, HNSW, IVF_FLAT/SQ8/PQ, DISKANN, SCANN, GPU_CAGRA, sparse inverted</td><td>HNSW, flat, dynamic (flat→HNSW), PQ/SQ/BQ/RQ compression</td><td>HNSW, exhaustive KNN; scalar/binary quantization</td></tr>
+        <tr><td>Metadata filter</td><td>No (IDSelector only; DIY)</td><td>Yes (<code>where</code>, <code>where_document</code>)</td><td>Yes</td><td>Yes (expressions + scalar indexes)</td><td>Yes (filter-aware HNSW, ACORN)</td><td>Yes (OData, pre/post filter)</td></tr>
+        <tr><td>Hybrid / BM25</td><td>No</td><td>Limited (full-text/sparse in newer and cloud versions)</td><td>Sparse-dense; integrated rerank models</td><td>Yes: sparse + BM25 function (2.5+), RRF/Weighted rankers</td><td>Yes: native BM25 + hybrid, rerank modules</td><td>Yes: RRF hybrid + semantic ranker (cross-encoder)</td></tr>
+        <tr><td>Multi-tenancy</td><td>DIY (index per tenant)</td><td>Tenants / databases / collections</td><td>Namespaces</td><td>DB/collection/partition, partition key</td><td>Native, per-tenant shards with hot/warm/cold states</td><td>Index per tenant or filter; security trimming / doc-level ACL</td></tr>
+        <tr><td>Scale</td><td>Billions in one process (you shard)</td><td>Small to medium</td><td>Billions (managed)</td><td>Billions (distributed, k8s)</td><td>Hundreds of millions to billions</td><td>Limited by tier/partitions (storage and vector quotas)</td></tr>
+        <tr><td>Pick when</td><td>Research, offline batch, embedded in your own service, max control</td><td>Prototypes, notebooks, local dev, small apps</td><td>Zero ops, fast time-to-market, elastic serverless cost</td><td>Very large self-hosted deployments, GPU indexes, cost control at scale</td><td>Many tenants, built-in hybrid, GraphQL/modules ecosystem</td><td>Azure / M365 stack, enterprise security, indexers for Blob/SharePoint/SQL, integrated vectorization</td></tr>
+        <tr><td>Watch out</td><td>No persistence layer, CRUD, replication or auth. Deletes are awkward.</td><td>Not built for heavy multi-node production load (check current version)</td><td>Vendor lock-in, data egress, cost at high QPS</td><td>Ops complexity (etcd, object storage, message queue). Milvus Lite for local use.</td><td>Memory sizing for HNSW, tuning shards and replicas</td><td>Pricing by SU/partition, index field schema changes often need a rebuild, quota limits</td></tr>
+      </tbody>
+    </table></div>
+    <p>Also worth naming: <b>Qdrant</b> (Rust, strong filtering, quantization, sparse vectors), <b>pgvector</b> / pgvectorscale (stays in Postgres with transactions, joins and RLS, HNSW/IVFFlat, good to roughly tens of millions of vectors), <b>Elasticsearch/OpenSearch</b> (existing lexical stack + kNN), <b>MongoDB Atlas Vector Search</b>, <b>LanceDB</b> (embedded, columnar, on object storage), <b>Vertex AI Vector Search</b>, and <b>Cosmos DB</b> (DiskANN).</p>
+    <pre><code class="language-python">import chromadb
+client = chromadb.PersistentClient(path="./chroma")
+col = client.get_or_create_collection("docs", metadata={"hnsw:space": "cosine"})
+col.add(ids=["c1", "c2"], documents=["HNSW graph index", "BM25 lexical"],
+        metadatas=[{"tenant": "acme"}, {"tenant": "acme"}])     # default local embedding fn
+res = col.query(query_texts=["graph ANN"], n_results=2, where={"tenant": "acme"})</code></pre>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"The vector store choice matters less than people think. What matters is filtering, hybrid search, multi-tenancy, ops model and cost at your scale. If the team already runs Postgres and the corpus is under ~10–50M vectors, pgvector with RLS is usually enough. On Azure I'd use AI Search for hybrid, semantic ranking and security trimming. Pinecone or Weaviate Cloud if we want zero ops. Milvus when we need to self-host at billion scale."</p></div>
+  </section>
+
+  <section>
+    <h2>RAG Failure Modes &amp; Fixes</h2>
+    <p>Barnett et al. (2024), "Seven Failure Points When Engineering a RAG System": missing content, missed top-ranked documents, not in context (lost during consolidation), not extracted, wrong format, incorrect specificity, incomplete answers. The table below maps these and other common failures to their causes and fixes.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Symptom</th><th>Likely cause</th><th>Fix</th></tr></thead>
+      <tbody>
+        <tr><td>"I don't know", or a hallucinated answer, though the document exists</td><td>Parsing lost the content (table, scan, image). The document was never ingested, or its ingest failed silently.</td><td>Ingest monitoring and coverage checks, a layout-aware parser, forced OCR, table summaries.</td></tr>
+        <tr><td>Right document, wrong chunk retrieved</td><td>The chunk lacks context, chunk size is wrong, a boundary split the answer.</td><td>Header prepending, parent-child, contextual retrieval, a chunk-size sweep.</td></tr>
+        <tr><td>Exact IDs, codes or names not found</td><td>Dense-only retrieval.</td><td>Hybrid BM25 + RRF, keyword boosting, metadata extraction (e.g. SKU field + filter).</td></tr>
+        <tr><td>Relevant chunk ranks 15th and is never used</td><td>Weak first-stage ordering.</td><td>Cross-encoder rerank, retrieve more then rerank, query rewriting.</td></tr>
+        <tr><td>Answer ignores a retrieved fact</td><td>"Lost in the middle", too many or noisy chunks, context overload.</td><td>Fewer, better chunks (top 5–8). Put the best chunks at the start and end. Compress context. Use citations-required prompting.</td></tr>
+        <tr><td>Outdated answer</td><td>Stale index, old document versions not deleted, duplicates.</td><td>Incremental sync with deletes, <code>updated_at</code> filter/boost, dedup, version metadata.</td></tr>
+        <tr><td>Multi-hop or comparative questions fail</td><td>A single retrieval cannot cover several entities.</td><td>Query decomposition, multi-query, agentic/iterative retrieval, GraphRAG for global questions.</td></tr>
+        <tr><td>Vague or conversational query fails</td><td>Follow-up questions such as "what about the second one?"</td><td>Rewrite the query using chat history into a standalone question. HyDE for short queries.</td></tr>
+        <tr><td>Numbers and aggregations wrong</td><td>Using RAG for analytics.</td><td>Route to text-to-SQL or tools. RAG is for lookup, not for SUM/AVG.</td></tr>
+        <tr><td>User sees another team's or tenant's document</td><td>Missing or incorrect ACL filter, cache leak.</td><td>Server-side security trimming, per-tenant cache keys, leak tests in CI.</td></tr>
+        <tr><td>Quality dropped after an "upgrade"</td><td>Embedding model changed without re-indexing, a different tokenizer or prefix.</td><td>Version embeddings, blue/green index, regression eval gate.</td></tr>
+        <tr><td>Prompt injection from documents</td><td>Malicious text in crawled or uploaded content.</td><td>Treat retrieved text as data, sanitise it, wrap it in delimiters, apply output filters, give tools least privilege.</td></tr>
+      </tbody>
+    </table></div>
+    <h3>Evaluating the pipeline</h3>
+    <ul>
+      <li><b>Retrieval:</b> recall@k / hit-rate, MRR, nDCG@k, context precision and recall, measured on labelled query→chunk or query→doc pairs.</li>
+      <li><b>Generation:</b> faithfulness/groundedness, answer relevance and correctness, citation accuracy. Tools: RAGAS, DeepEval, TruLens, Arize Phoenix, LangSmith, Azure AI Foundry evaluators.</li>
+      <li>Build a golden set from real logs plus SME-written questions. Synthetic questions generated from chunks are a useful start, but they are biased towards lexical overlap with the source chunk.</li>
+    </ul>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"When a RAG answer is wrong I triage in pipeline order. Was the content parsed and indexed? Was it retrieved in the top-k? Did it survive reranking into the context? Did the model use it faithfully? Each stage has its own metric, so I can tell whether the bug is in ingestion, retrieval or generation instead of guessing at prompt changes."</p></div>
+  </section>
+
+  <section>
+    <h2>Interview Q&amp;A</h2>
+
+    <details class="qa"><summary>Why do naive PDF loaders hurt RAG quality, and what does a layout-aware parser do differently? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>PDFs store positioned glyphs, not paragraphs. Naive extractors interleave columns, flatten tables into unaligned numbers, keep page headers and footers in every chunk, and skip scanned pages. Layout-aware parsers (Docling, Unstructured hi_res, LlamaParse, Azure Document Intelligence) run a layout-detection model to classify regions, recover reading order, reconstruct table structure as Markdown or HTML, and OCR images. They output a hierarchical document with page and bbox provenance. That gives you cleaner chunks, section-path metadata for context, and citations. I benchmark 2–3 parsers on a sample of the real corpus, because results vary a lot by document type.</p></div>
+    </details>
+
+    <details class="qa"><summary>Docling vs LlamaParse vs MarkItDown vs Unstructured — how do you choose? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><ul>
+        <li><b>Docling:</b> open source, local, strong tables and layout, no per-page cost. My default for on-prem and regulated data.</li>
+        <li><b>LlamaParse:</b> managed and often best on very hard PDFs (charts, complex financial tables), but data leaves your tenancy and you pay per page.</li>
+        <li><b>MarkItDown:</b> fast and lightweight for Office/HTML → Markdown. Not layout-aware for PDFs unless paired with Document Intelligence.</li>
+        <li><b>Unstructured:</b> element-typed output and many connectors, a good fit when ETL breadth matters. hi_res is slow and the best models are in the paid tier.</li>
+      </ul><p>I decide on data residency, document mix, volume and cost, and accuracy on a labelled sample (table cell accuracy, reading order). I often route by file type: Office files to MarkItDown, digital PDFs to Docling, scans to Document Intelligence.</p></div>
+    </details>
+
+    <details class="qa"><summary>How would you build an incremental web-crawl ingestion pipeline? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>Seed from sitemaps and a <code>map</code> step. Crawl with Crawl4AI/Firecrawl (JS sites) or Scrapy (scale), obeying robots.txt with per-domain rate limits. Canonicalise URLs. Store ETag, Last-Modified and a content hash per URL. On re-crawl, use conditional GETs and sitemap lastmod, and only re-parse and re-embed when the normalised content hash changes. Pages that now return 404/410 trigger a delete of all their chunks. Dedup with SHA-256 for exact copies and MinHash/SimHash for near-dups (mirrors, print views). Strip boilerplate before chunking. Schedule by change frequency, and emit metrics: pages crawled, changed, failed, and index lag.</p></div>
+    </details>
+
+    <details class="qa"><summary>Fixed-size vs semantic vs parent-child chunking: trade-offs? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>Fixed-size is simple but cuts through meaning. Recursive/structure-aware splitting is the practical default. Semantic chunking splits where embedding similarity between adjacent sentences drops, which gives coherent chunks, but it adds ingest cost and its measured gains are often small. Parent-child separates the <i>matching</i> unit from the <i>context</i> unit: small child chunks give precise embeddings, and the parent section gives the LLM enough context. Start at ~512 tokens with 10–20% overlap and tune on a golden set.</p></div>
+    </details>
+
+    <details class="qa"><summary>What are contextual retrieval and late chunking, and when would you use each? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>Both fix chunks that lose meaning when isolated. <b>Contextual retrieval</b> (Anthropic) uses an LLM to prepend a short document-aware context to every chunk before both embedding and BM25. It costs one LLM call per chunk, made cheaper by prompt caching the document, and it reduced retrieval failures by ~49% (67% with reranking) in their tests. <b>Late chunking</b> (Jina) embeds the whole document with a long-context model and then pools token embeddings per chunk, so each vector carries document context without LLM calls. It needs a model with long context and token-level output, and it doesn't help BM25. I'd use contextual retrieval when the ingest budget allows and quality matters most, and late chunking for a cheaper improvement to the dense side only.</p></div>
+    </details>
+
+    <details class="qa"><summary>When are cosine similarity and dot product the same? How does Euclidean relate? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>When the vectors are L2-normalised, cosine = a·b / (‖a‖‖b‖) = a·b. For unit vectors, ‖a−b‖² = 2 − 2·cos(a,b), so Euclidean distance is a monotonically decreasing function of cosine and gives the same ranking. So normalise and use inner product, which is cheapest. If the vectors are not normalised, dot product rewards magnitude, which some models are trained to exploit. Use the metric the model card specifies.</p></div>
+    </details>
+
+    <details class="qa"><summary>Explain bi-encoders vs cross-encoders. Why not just use a cross-encoder for everything? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>A bi-encoder embeds query and documents separately. Document vectors are precomputed and searched with ANN in milliseconds across millions of documents. A cross-encoder feeds the (query, doc) pair through one transformer with full cross-attention and outputs a relevance score. It is more accurate, but nothing can be precomputed, so scoring 10M documents per query is infeasible. Hence the two stages: bi-encoder (+ BM25) for recall over the top 50–200, then cross-encoder for precision down to the top 5–10. ColBERT-style late interaction sits between the two.</p></div>
+    </details>
+
+    <details class="qa"><summary>Walk me through HNSW and its parameters. What do you tune when recall is too low? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>HNSW builds a layered proximity graph. The search enters at the top sparse layer, greedily moves closer to the query, descends layer by layer, and does a beam search of width efSearch at layer 0. <b>M</b> is the number of links per node (memory and recall). <b>efConstruction</b> is the build-time beam (graph quality, build time). <b>efSearch</b> is the query-time beam (recall vs latency, tunable per query). For low recall: first raise efSearch (e.g. 64 → 128 → 256) and measure recall@10 against a flat index. If that plateaus, rebuild with higher M (16 → 32) and efConstruction (200 → 400). Also check for heavy deletes (tombstones degrade the graph, so compact or rebuild), metric mismatch, and selective filters that break graph connectivity.</p></div>
+    </details>
+
+    <details class="qa"><summary>IVF and PQ: how do they work, and what is the memory math? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>IVF clusters vectors into nlist k-means cells and searches only the nprobe nearest cells. Use nlist ≈ 4–16·√N and nprobe at ~1–10% of nlist. PQ splits a vector into m sub-vectors and quantises each to one of 256 centroids (1 byte). A 768-d float32 vector is 3,072 B, and with m=96 it becomes 96 B, a 32× compression. 100M vectors shrink from ~307 GB to ~9.6 GB. Distances are approximate (ADC lookup tables), so recall drops. The usual fix is to over-fetch and rescore the top candidates with full-precision vectors, kept on disk or in a secondary store.</p></div>
+    </details>
+
+    <details class="qa"><summary>Pre-filtering vs post-filtering — what goes wrong with each? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>Post-filtering runs ANN top-k and then removes non-matching results. With a selective filter (e.g. one tenant out of 10k) you may get 0 of the 10 results you asked for, and over-fetching only partly helps. Pre-filtering restricts the search to the allowed ID set, so it is correct, but naive HNSW traversal can disconnect when most nodes are filtered out, and brute force over a large allowed set is slow. Modern engines use filter-aware traversal (Qdrant, Weaviate ACORN, Milvus bitsets, pgvector iterative scan) and switch to brute force for small subsets. For always-present, low-cardinality keys like tenant, partitioning beats filtering. Always index the filter fields.</p></div>
+    </details>
+
+    <details class="qa"><summary>Design multi-tenant isolation for a SaaS RAG product with 5,000 tenants, 20 of them enterprise customers needing strict isolation. <span class="tag senior">Architect</span></summary>
+      <div class="answer"><ul>
+        <li><b>Tiered model:</b> the 20 enterprise tenants get a dedicated index/collection, or a dedicated cluster or region if they need BYOK or residency. The long tail uses namespaces (Pinecone), a partition key (Milvus), or native tenants (Weaviate) in a shared cluster.</li>
+        <li><b>Enforcement:</b> tenant and groups are derived from the auth token on the server. One retrieval service injects scope and ACL filters, and no caller can pass a raw filter.</li>
+        <li><b>Defence in depth:</b> RLS if Postgres, per-tenant encryption keys for premium tiers, per-tenant cache and prompt-cache keys, tenant-scoped logs.</li>
+        <li><b>Lifecycle:</b> tenant offboarding means dropping the namespace or partition (GDPR erasure). Weaviate can offload idle tenants to cold storage.</li>
+        <li><b>Testing:</b> automated cross-tenant canary documents and leak tests in CI and production monitoring. Noisy-neighbour protection through per-tenant rate limits and quotas.</li>
+      </ul></div>
+    </details>
+
+    <details class="qa"><summary>How does security trimming work in Azure AI Search? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>The classic pattern: add a filterable string collection field (e.g. <code>group_ids</code>) to each document at ingest, populated from the source ACLs. At query time the backend reads the user's Entra group claims and adds <code>$filter=group_ids/any(g: search.in(g, 'g1,g2,g3'))</code>. The filter applies to both the keyword and vector parts, and preFilter mode keeps the vector results complete. You must keep ACLs in sync when permissions change. Newer API versions (2025 preview) add native document-level access control. Search can ingest ACLs from ADLS Gen2 and SharePoint and enforce them using the caller's token passed in a request header. Check whether it is GA for your region and API version before relying on it.</p></div>
+    </details>
+
+    <details class="qa"><summary>Why hybrid search? Explain RRF and why it's preferred over adding scores. <span class="tag">Basics</span></summary>
+      <div class="answer"><p>Dense retrieval misses exact tokens (error codes, SKUs, names, acronyms), and BM25 misses paraphrases and synonyms. They fail differently, so combining them raises recall. RRF scores each document as Σ 1/(k + rank) across the result lists, with k ≈ 60. It uses only ranks, so it sidesteps the problem that BM25 scores (unbounded) and cosine scores (around 0–1) live on different scales and distributions. It is parameter-light and robust, and documents ranked well by both lists rise to the top. Weighted score fusion with α can beat RRF when tuned, but it needs score normalisation and re-tuning per corpus.</p></div>
+    </details>
+
+    <details class="qa"><summary>Users search for "ERR-4021" and get irrelevant results. What do you do? <span class="tag">Scenario</span></summary>
+      <div class="answer"><p>That is the classic dense-only failure: the embedding tokenises the code into fragments and maps it to a generic "error" region. Fixes: add BM25 or learned sparse retrieval with RRF fusion. Make sure the analyser doesn't split the code badly (use a keyword field or custom tokenizer). Extract error codes into a metadata field at ingest and do exact-match filtering or boosting when a regex detects a code in the query. Add a cross-encoder rerank. Then add a test case for it in the golden set.</p></div>
+    </details>
+
+    <details class="qa"><summary>Answers are correct in testing but users complain about outdated policies in prod. Diagnose. <span class="tag">Scenario</span></summary>
+      <div class="answer"><p>Most likely stale or duplicate chunks: old versions were never deleted when a document was updated (chunk IDs shifted), or the same policy exists in several locations. Check the ingest logs for delete handling and look for multiple <code>doc_id</code> versions. Fixes: delete by doc_id before re-inserting, deterministic IDs, a content-hash change detector, near-dup detection, <code>effective_date</code>/<code>version</code> metadata with a "latest only" filter or recency boost, and an index-freshness SLA with monitoring (source updated_at vs indexed_at).</p></div>
+    </details>
+
+    <details class="qa"><summary>Retrieval recall@20 is 0.92 but answer accuracy is only 0.6. Where do you look? <span class="tag">Scenario</span></summary>
+      <div class="answer"><p>Retrieval finds the evidence, so the loss happens after retrieval. Check: (1) ordering, i.e. is the gold chunk in the top 5 you actually put in the prompt? If not, add or improve the reranker. (2) Context overload and lost-in-the-middle, i.e. too many noisy chunks, so send fewer and better ones and put the best first. (3) Chunk content: is the answer split across chunks or missing table context? Use parent expansion. (4) Prompting: require citations, allow "not found", give clear instructions for conflicting sources. (5) Model capability for multi-hop reasoning. Measure context precision and faithfulness separately to pin it down.</p></div>
+    </details>
+
+    <details class="qa"><summary>You need to switch embedding models in production with 200M chunks. How? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>Vectors from different models are incompatible, so this is a full re-embed. First run an offline eval on the golden set to justify the switch. Then do a blue/green migration: create a new index or collection (it may have a different dimension), backfill it with a batch GPU job or async batch API (throttled, resumable, idempotent IDs), and dual-write new or changed documents to both indexes during the backfill. Shadow traffic or A/B test, then cut over with an alias swap and keep the old index for rollback. Store <code>embedding_model</code> and <code>version</code> in metadata. Cost it in advance (tokens × price or GPU hours) and consider Matryoshka truncation or quantization to cut storage.</p></div>
+    </details>
+
+    <details class="qa"><summary>How would you pick a vector database for a new enterprise RAG platform? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>My criteria: scale (vectors, dimension, growth), QPS and p95 latency, filtering and hybrid support, multi-tenancy and RBAC, security and compliance (private networking, CMK, region), ops model (managed vs self-hosted skills), cost curve (storage vs QPS pricing), ecosystem integrations, and the existing stack. Typical outcomes: Azure shop → Azure AI Search (hybrid + semantic ranker + security trimming + indexers). Postgres shop with under ~50M vectors → pgvector. Zero-ops SaaS → Pinecone or Weaviate Cloud. Billion-scale self-hosted → Milvus. Prototype → Chroma or FAISS. I'd run a bake-off on real data measuring recall at fixed latency, and keep a thin retrieval abstraction so I can switch later.</p></div>
+    </details>
+
+    <details class="qa"><summary>How do you handle tables and charts in RAG? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>Parse tables structurally (Docling TableFormer, Document Intelligence), keep them as Markdown or HTML, and never split mid-table. If a long table must be split, repeat the header row. Generate an LLM summary of each table, then embed the summary plus caption plus heading and return the full table (multi-vector retrieval). For charts, use a VLM caption and keep the image reference so a multimodal model can read it at answer time. For heavy numeric Q&amp;A, load tables into a SQL store and route aggregation questions to text-to-SQL rather than hoping the LLM adds numbers from chunks. ColPali-style page-image retrieval is an option for visually dense documents.</p></div>
+    </details>
+
+    <details class="qa"><summary>Your RAG p95 latency is 4 s. Budget it and cut it down. <span class="tag">Scenario</span></summary>
+      <div class="answer"><p>Trace each stage: query rewrite LLM call (often 500–1000 ms), embedding call (20–100 ms API), ANN + BM25 (10–50 ms), reranking (30–300 ms), and LLM generation (time to first token plus output tokens, usually dominant). Fixes: drop or shrink the rewrite step (use a small model, or only rewrite follow-up questions), run dense and sparse retrieval in parallel, cap rerank candidates at ~50 and truncate them, host the reranker on GPU or use a smaller one, send fewer context tokens, stream the response, use a semantic cache for frequent questions (tenant-scoped), use prompt caching for the static system prompt, and lower efSearch slightly if recall allows. Report TTFT separately from total latency.</p></div>
+    </details>
+
+    <details class="qa"><summary>How do you evaluate retrieval quality and set k? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>Build a golden set of query → relevant chunk/doc IDs (from logs plus SMEs, augmented with synthetic data). Measure recall@k / hit-rate (did we fetch it?), MRR and nDCG (is it ranked high?), and context precision (how much of the context is noise?). Sweep chunk size, k, hybrid α or RRF weights, and reranker settings. Pick first-stage k where recall plateaus (often 50–100) and final k where answer quality peaks (often 3–8). Re-run the evaluation as a CI gate whenever the parser, chunker, embedding model or index parameters change.</p></div>
+    </details>
+  </section>
+
+  <section>
+    <h2>Last-minute cheat sheet</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Topic</th><th>Must-remember</th></tr></thead>
+      <tbody>
+        <tr><td>Parsers</td><td>Docling (OSS, local, TableFormer). LlamaParse (SaaS, hard PDFs). MarkItDown (lightweight → Markdown, not layout-aware for PDFs). Unstructured (<code>partition</code>, fast/hi_res/ocr_only, chunk_by_title). Azure Document Intelligence (prebuilt-layout).</td></tr>
+        <tr><td>Crawlers</td><td>Crawl4AI (OSS, Playwright, Markdown). Firecrawl (API: scrape/crawl/map/extract). Scrapy (<code>ROBOTSTXT_OBEY</code>, AutoThrottle). Incremental: ETag/If-None-Match, lastmod, content hash. Dedup: SHA-256 + MinHash/SimHash.</td></tr>
+        <tr><td>Chunk size / overlap</td><td>256–512 tokens for facts, 512–1024 for narrative, 10–20% overlap, below the model's max sequence length. Parent-child: child 100–300, parent 1–2k.</td></tr>
+        <tr><td>Contextual retrieval</td><td>LLM-generated 50–100 token context per chunk, applied to embeddings + BM25. ~35% / 49% / 67% fewer failures (embeddings / +BM25 / +rerank).</td></tr>
+        <tr><td>Metrics</td><td>Normalised vectors: cos = dot; ‖a−b‖² = 2 − 2cos → same ranking. Cosine distance = 1 − cos.</td></tr>
+        <tr><td>Embedding dims</td><td>MiniLM-L6 384. bge-small 384 / base 768 / large 1024. bge-m3 1024 (8k context, dense + sparse + multi-vector). OpenAI 3-small 1536 / 3-large 3072 (Matryoshka <code>dimensions</code>).</td></tr>
+        <tr><td>HNSW</td><td>M 16 (8–64), efConstruction 100–400, efSearch ≥ k (50–200). Memory ≈ N·(4d + 8M) bytes.</td></tr>
+        <tr><td>IVF</td><td>nlist ≈ 4–16·√N, nprobe ≈ 1–10% of nlist. Needs training.</td></tr>
+        <tr><td>PQ</td><td>768-d float32 = 3,072 B → PQ96×8-bit = 96 B (32×). d % m == 0. Rescore with full vectors. SQ8 = 4×, binary = 32×.</td></tr>
+        <tr><td>Filtering</td><td>Post-filter returns fewer than k results. Pre-filter / in-graph filtering is correct. Partition low-cardinality keys. Index filter fields.</td></tr>
+        <tr><td>Multi-tenancy</td><td>Pinecone namespaces. Milvus partition key. Weaviate native tenants (hot/inactive/offloaded). Azure AI Search index per tenant or security trimming via <code>search.in</code>. pgvector + RLS. Filters are always injected server-side.</td></tr>
+        <tr><td>RRF</td><td>Σ 1/(k + rank), k = 60. Rank-based, no score normalisation. Azure AI Search hybrid = RRF. Weaviate alpha (1 = vector, 0 = BM25).</td></tr>
+        <tr><td>BM25</td><td>k₁ 1.2–2.0, b 0.75.</td></tr>
+        <tr><td>Rerank</td><td>Retrieve 50–100 → cross-encoder → top 3–8. ms-marco-MiniLM-L-6-v2, bge-reranker-v2-m3, Cohere Rerank 3.5, Azure semantic ranker (top 50).</td></tr>
+        <tr><td>Exact vs ANN</td><td>Flat is fine up to ~100k–1M vectors. Beyond that HNSW. Beyond RAM: IVF-PQ / DiskANN / quantization.</td></tr>
+        <tr><td>Eval</td><td>recall@k, MRR, nDCG, context precision; faithfulness, answer relevance. RAGAS / DeepEval / Phoenix / LangSmith. Golden set of 50–200+ queries as a CI gate.</td></tr>
+        <tr><td>Failure points</td><td>Missing content, missed top-ranked, not in context, not extracted, wrong format, wrong specificity, incomplete (Barnett et al. 2024).</td></tr>
+      </tbody>
+    </table></div>
+    <div class="grid">
+      <div class="card"><h4>Default production recipe</h4><p>Docling parse → structure-aware chunks of 512 tokens with heading path → bge/e5/OpenAI embeddings (normalised) → HNSW + BM25 → RRF → cross-encoder → top 5 with citations.</p></div>
+      <div class="card"><h4>Never forget</h4><p>Re-embed on any model change. Delete old chunks on update. Filter tenant and ACL on the server. Measure retrieval separately from generation.</p></div>
+      <div class="card"><h4>Scale ladder</h4><p>Chroma/FAISS flat → pgvector/HNSW → managed (Pinecone, Weaviate, AI Search) → Milvus distributed with IVF-PQ/DiskANN/GPU.</p></div>
+    </div>
+  </section>
+</main>
+</div>
+<script src="assets/app.js"></script>
+</body>
+</html>

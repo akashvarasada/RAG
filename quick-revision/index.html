@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quick Revision — Gen AI / Agentic AI / Data &amp; AI Architect</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-title="All topics">
+<div class="layout">
+<main style="max-width:1100px;margin:0 auto">
+  <div class="hero">
+    <h1>Interview Quick Revision</h1>
+    <p class="subtitle">Python Gen AI · Agentic AI · Gen AI · Data &amp; AI Architect. One page per topic: a TL;DR, core concepts with code, comparison tables, gotchas, lines worth saying out loud, and interview Q&amp;A you can open one at a time.</p>
+  </div>
+
+  <div class="topic-grid">
+    <a class="topic-card" href="01-python-backend-concurrency.html">
+      <div class="num">Topic 1</div>
+      <h3>Python Backend &amp; Concurrency</h3>
+      <p>asyncio event loop, gather, semaphores, to_thread, loop starvation · FastAPI, SSE, WebSockets, StreamingResponse, disconnects · Pydantic v2, decorators, context managers, GIL, memory, pytest for async/LLM code.</p>
+    </a>
+    <a class="topic-card" href="02-agentic-ai-orchestration.html">
+      <div class="num">Topic 2</div>
+      <h3>Agentic AI &amp; Multi-Agent Orchestration</h3>
+      <p>LangGraph vs CrewAI vs AutoGen, LlamaIndex, NeMo Agent Toolkit · tool calling, structured outputs, Instructor, recursion limits, HITL gates · short- vs long-term memory, summarisation, context overflow.</p>
+    </a>
+    <a class="topic-card" href="03-rag-data-pipelines.html">
+      <div class="num">Topic 3</div>
+      <h3>RAG &amp; Data Pipelines</h3>
+      <p>Docling, LlamaParse, MarkItDown, Unstructured, crawling · fixed, semantic and parent-child chunking, bi-encoders, similarity metrics · vector DBs, HNSW/IVF/PQ, filtering, multi-tenancy, hybrid search, reranking.</p>
+    </a>
+    <a class="topic-card" href="04-llm-internals-finetuning-inference.html">
+      <div class="num">Topic 4</div>
+      <h3>LLM Internals, Fine-Tuning &amp; Inference</h3>
+      <p>Self-attention, BPE/SentencePiece, encoder vs decoder, long context, open vs closed models · prompt vs RAG vs fine-tune, LoRA, QLoRA, peft/trl · KV cache, PagedAttention, vLLM, quantisation, TTFT vs ITL.</p>
+    </a>
+    <a class="topic-card" href="06-llmops-cloud-observability-security.html">
+      <div class="num">Topic 6</div>
+      <h3>LLMOps: Cloud, Observability &amp; Security</h3>
+      <p>Docker, CI/CD, GPU sizing, Bedrock, SageMaker, Azure OpenAI, Vertex AI · tracing, per-tenant cost, RAGAS, LLM-as-a-judge gates · prompt injection, NeMo Guardrails, Llama Guard, PII, least privilege, hallucinations.</p>
+    </a>
+    <a class="topic-card" href="07-fullstack-integration-leadership.html">
+      <div class="num">Topic 7</div>
+      <h3>Full-Stack Integration &amp; Leadership</h3>
+      <p>Contract-first OpenAPI, mock LLM layers, streaming to React/Next.js/Angular/Vue · prompt versioning, review checklists for non-deterministic code, cost/latency budgets, mentoring across teams.</p>
+    </a>
+  </div>
+
+  <h2>How to use these pages</h2>
+  <ul>
+    <li><strong>Night before:</strong> read only the TL;DR boxes and the purple <em>Say this</em> callouts.</li>
+    <li><strong>Practice:</strong> open each Q&amp;A, answer out loud first, then compare.</li>
+    <li><strong>Keys:</strong> press <code>/</code> to filter a page, <code>Esc</code> to clear. The sidebar has expand/collapse and a light/dark toggle.</li>
+    <li><strong>Print:</strong> printing a page opens every answer.</li>
+  </ul>
+</main>
+</div>
+<script src="assets/app.js"></script>
+</body>
+</html>

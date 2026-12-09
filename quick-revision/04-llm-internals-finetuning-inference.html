@@ -1,0 +1,543 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4. LLM Internals, Fine-Tuning &amp; Inference — Quick Revision</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-title="4. LLM Internals, Fine-Tuning &amp; Inference">
+<div class="layout">
+<aside class="sidebar"></aside>
+<main>
+  <h1>LLM Internals, Fine-Tuning &amp; Inference Optimization</h1>
+  <p class="subtitle">How transformers work, how to adapt them cheaply (LoRA/QLoRA), and how to serve them fast (KV cache, vLLM, quantisation, TTFT vs ITL).</p>
+
+  <div class="tldr">
+    <h3>TL;DR — 60-second recap</h3>
+    <ul>
+      <li><strong>Attention</strong> = softmax(QK<sup>T</sup>/√d<sub>k</sub>)V. The √d<sub>k</sub> keeps dot-product variance ~1 so softmax doesn't saturate. Cost is O(n²) in sequence length.</li>
+      <li><strong>Decoder-only</strong> (GPT, Llama, Mistral, Qwen) dominates generation; <strong>encoder-only</strong> (BERT) for embeddings/classification; <strong>enc-dec</strong> (T5) for seq2seq.</li>
+      <li><strong>GQA</strong> (shared K/V heads) shrinks the KV cache 4–8×; <strong>RoPE</strong> encodes relative position; <strong>YaRN / RoPE scaling</strong> extends context.</li>
+      <li><strong>FlashAttention</strong> is exact attention, IO-aware tiling: O(n) memory, same FLOPs, much faster.</li>
+      <li><strong>Prompt → RAG → fine-tune</strong>: prompt for behaviour, RAG for knowledge/freshness, fine-tune for form/style/latency. Fine-tuning is a poor way to add facts.</li>
+      <li><strong>LoRA</strong>: W' = W + (α/r)·BA, train only A,B (~0.1–1% params). <strong>QLoRA</strong>: frozen base in 4-bit NF4 + double quant + paged optimizers.</li>
+      <li><strong>KV cache bytes</strong> = 2 × layers × kv_heads × head_dim × seq × batch × bytes. Llama-3-8B fp16 ≈ 128 KiB/token.</li>
+      <li><strong>Prefill</strong> is compute-bound → drives <strong>TTFT</strong>; <strong>decode</strong> is memory-bandwidth-bound → drives <strong>ITL</strong>.</li>
+      <li><strong>vLLM</strong>: PagedAttention (KV in blocks, ~no fragmentation) + continuous batching + prefix caching + chunked prefill + speculative decoding.</li>
+      <li><strong>Quantisation</strong>: AWQ/GPTQ = INT4 weight-only (great for memory-bound decode); FP8 W8A8 on Hopper+/Ada is near-lossless and speeds up prefill too.</li>
+      <li>Throughput vs latency is the core trade-off: bigger batches raise tokens/s/GPU but hurt ITL.</li>
+    </ul>
+  </div>
+
+  <section>
+    <h2>Self-Attention &amp; the Transformer Block</h2>
+    <h3>The formula</h3>
+    <div class="flow">Attention(Q, K, V) = softmax( Q·Kᵀ / √d_k  + mask ) · V
+
+X (n × d_model) ──► Q = X·W_Q,  K = X·W_K,  V = X·W_V     (each n × d_k per head)
+Q·Kᵀ  (n × n scores) ──► scale ──► causal mask (−∞ above diagonal) ──► softmax rows ──► × V</div>
+    <dl class="kv">
+      <dt>Q / K / V</dt><dd>Query = "what am I looking for", Key = "what do I contain", Value = "what I pass on if matched". Learned linear projections of the same input (self-attention) or of encoder output (cross-attention: Q from decoder, K/V from encoder).</dd>
+      <dt>Why √d<sub>k</sub></dt><dd>If q, k components are ~unit variance and independent, q·k has variance d<sub>k</sub>. Large logits push softmax into one-hot regions with near-zero gradients. Dividing by √d<sub>k</sub> restores variance ≈ 1.</dd>
+      <dt>Multi-head</dt><dd>h heads with d<sub>k</sub> = d<sub>model</sub>/h each attend in different subspaces (syntax, coreference, position…); outputs concatenated and projected by W<sub>O</sub>. Same FLOPs as one big head.</dd>
+      <dt>Causal mask</dt><dd>Decoder token i can only attend to positions ≤ i (set future logits to −∞ before softmax). This is what makes next-token training parallel and generation autoregressive.</dd>
+      <dt>Cost</dt><dd>Scores matrix is n×n per head per layer → O(n²·d) compute and (naively) O(n²) memory. MLP is O(n·d²). For short contexts the MLP dominates; for long contexts attention dominates.</dd>
+    </dl>
+    <h3>Modern decoder block (Llama-style)</h3>
+    <div class="flow">x ──► RMSNorm ──► Attention (RoPE on Q,K; GQA) ──► + x   (residual)
+  ──► RMSNorm ──► SwiGLU MLP (gate, up, down proj) ──► + residual ──► next layer
+Pre-norm (norm before sublayer) is standard: more stable training than post-norm.</div>
+    <pre><code class="language-python">import torch, math
+
+def causal_attention(q, k, v):
+    # q, k, v: (batch, heads, seq, head_dim)
+    d_k = q.size(-1)
+    scores = q @ k.transpose(-2, -1) / math.sqrt(d_k)          # (b, h, n, n)
+    n = q.size(-2)
+    mask = torch.triu(torch.ones(n, n, dtype=torch.bool, device=q.device), 1)
+    scores = scores.masked_fill(mask, float("-inf"))
+    return torch.softmax(scores, dim=-1) @ v
+
+# In practice use the fused kernel (dispatches to FlashAttention / mem-efficient):
+out = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)</code></pre>
+
+    <h3>MHA vs MQA vs GQA</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Variant</th><th>K/V heads</th><th>KV cache</th><th>Quality</th><th>Used by</th></tr></thead>
+      <tbody>
+        <tr><td>MHA (multi-head)</td><td>= query heads (h)</td><td>1× (largest)</td><td>Baseline</td><td>GPT-2/3, Llama-2-7B</td></tr>
+        <tr><td>MQA (multi-query)</td><td>1 shared</td><td>1/h</td><td>Some degradation, training instability</td><td>PaLM, Falcon</td></tr>
+        <tr><td>GQA (grouped-query)</td><td>g groups (e.g. 8)</td><td>g/h (e.g. 8/32 = 1/4)</td><td>≈ MHA</td><td>Llama-2-70B, Llama 3/4, Mistral, Qwen</td></tr>
+        <tr><td>MLA (multi-head latent)</td><td>Low-rank compressed latent</td><td>Much smaller than GQA</td><td>≈ MHA</td><td>DeepSeek-V2/V3/R1</td></tr>
+      </tbody>
+    </table></div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"Decode is memory-bandwidth bound, and the KV cache is often the largest consumer of memory at long context or high concurrency. GQA shares K/V heads across query groups, cutting the cache by h/g, typically 4–8×, with negligible quality loss. That directly buys more concurrent sequences per GPU."</p></div>
+
+    <h3>Positional encoding: RoPE and context extension</h3>
+    <dl class="kv">
+      <dt>RoPE</dt><dd>Rotary Position Embedding rotates each 2-D pair of Q and K dimensions by angle pos·θ<sub>i</sub>, θ<sub>i</sub> = base<sup>−2i/d</sup>. The dot product q<sub>m</sub>·k<sub>n</sub> then depends only on (m−n), giving relative position for free with no learned parameters. Base 10,000 originally; Llama 3 uses 500,000 for longer context.</dd>
+      <dt>Why extension is hard</dt><dd>Beyond the trained length, low-frequency dimensions see rotation angles never seen in training → attention breaks down (perplexity explodes).</dd>
+      <dt>Position Interpolation (linear)</dt><dd>Scale positions by L<sub>train</sub>/L<sub>target</sub> so angles stay in the trained range. Simple; hurts high-frequency (local) resolution; needs a short fine-tune.</dd>
+      <dt>NTK-aware scaling</dt><dd>Increase the RoPE base instead of squashing positions: high frequencies barely change, low frequencies get interpolated. Works partially without fine-tuning.</dd>
+      <dt>YaRN</dt><dd>Per-frequency ("NTK-by-parts") interpolation: leave high-frequency dims alone, interpolate low-frequency dims, blend in between, plus an attention temperature tweak. Strong results with small fine-tuning; used by Qwen (rope_scaling type "yarn") and others.</dd>
+      <dt>Llama 3.1 rope scaling</dt><dd>Similar frequency-dependent scheme baked into the config ("rope_type": "llama3") to reach 128K.</dd>
+      <dt>Alternatives</dt><dd>ALiBi (linear distance bias, extrapolates; BLOOM, MPT), sliding-window attention (Mistral 7B: 4K window), attention sinks/StreamingLLM for infinite streams.</dd>
+    </dl>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Advertised context ≠ effective context. Models often degrade on retrieval/reasoning well before their max window ("lost in the middle", needle-in-haystack passes but multi-hop fails). Long context also inflates KV cache and TTFT linearly-to-quadratically. Benchmark (e.g. RULER-style) on your task before betting the architecture on 1M-token prompts instead of RAG.</p></div>
+
+    <h3>FlashAttention</h3>
+    <p>Standard attention writes the n×n score matrix to GPU HBM, then reads it back for softmax and ×V — memory-traffic bound. FlashAttention tiles Q, K, V into SRAM-sized blocks, uses an <strong>online softmax</strong> (running max and sum) so it never materialises the full matrix, and recomputes in the backward pass instead of storing it.</p>
+    <ul>
+      <li><strong>Exact</strong> attention (not an approximation). FLOPs still O(n²); memory O(n); wall-clock 2–4× faster in typical cases.</li>
+      <li>FA-2: better work partitioning across warps. FA-3: Hopper-specific (async TMA, warp specialisation, FP8). Used under the hood by PyTorch SDPA, vLLM, TGI, SGLang.</li>
+      <li>Inference variants: FlashDecoding / split-KV parallelise across the KV length for long-context decode; FlashInfer is a kernel library used by vLLM/SGLang.</li>
+    </ul>
+
+    <h3>Mixture of Experts (MoE) — briefly</h3>
+    <p>Replace the dense MLP with E expert MLPs and a router that sends each token to its top-k experts (k = 1–2, or 8 of 256 in DeepSeek-V3 plus shared experts). Parameters scale without proportional compute.</p>
+    <div class="grid">
+      <div class="card"><h4>Mixtral 8x7B</h4><p>~47B total, ~13B active per token (top-2 of 8).</p></div>
+      <div class="card"><h4>DeepSeek-V3 / R1</h4><p>671B total, ~37B active; fine-grained + shared experts, MLA.</p></div>
+      <div class="card"><h4>Others</h4><p>Qwen3-235B-A22B, Llama 4 Scout/Maverick, gpt-oss-120b — "A22B" style names = active params.</p></div>
+    </div>
+    <div class="callout warn"><span class="label">Gotcha</span><p>MoE saves <em>compute</em>, not <em>memory</em>: all experts must be resident (or offloaded). Serving needs expert parallelism and suffers from load imbalance; small-batch decode still reads many experts' weights. Active params drive FLOPs/latency; total params drive VRAM.</p></div>
+  </section>
+
+  <section>
+    <h2>Tokenization: BPE, SentencePiece, WordPiece</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th></th><th>BPE (byte-level)</th><th>SentencePiece</th><th>WordPiece</th></tr></thead>
+      <tbody>
+        <tr><td>What</td><td>Algorithm: start from bytes, repeatedly merge most frequent adjacent pair</td><td>Library/framework: trains BPE <em>or</em> Unigram LM directly on raw text, whitespace as "▁"</td><td>Algorithm: merge pair maximising likelihood (freq(ab)/freq(a)·freq(b))</td></tr>
+        <tr><td>Pre-tokenisation</td><td>Regex split (words, digits, punctuation) then BPE</td><td>None needed — language-agnostic (good for CJK, no spaces)</td><td>Whitespace/punct split first</td></tr>
+        <tr><td>OOV</td><td>None — any byte sequence encodable</td><td>Byte fallback option avoids UNK</td><td>[UNK] possible; "##" marks continuation</td></tr>
+        <tr><td>Used by</td><td>GPT-2/3/4 (tiktoken: cl100k, o200k), Llama 3 (128K vocab), Qwen (~151K)</td><td>Llama 1/2 (32K, BPE), T5/mT5 (Unigram), Mistral, Gemma</td><td>BERT, DistilBERT, ELECTRA</td></tr>
+      </tbody>
+    </table></div>
+    <ul>
+      <li><strong>Vocab size trade-off</strong>: bigger vocab → fewer tokens per text (cheaper, longer effective context, better multilingual) but larger embedding/LM-head matrices and softmax cost.</li>
+      <li>Rule of thumb: ~4 characters ≈ 1 token ≈ 0.75 English words; non-English and code often cost 1.5–3× more tokens.</li>
+      <li>Tokenisation explains classic failures: counting letters ("strawberry"), arithmetic on multi-digit chunks, trailing-space sensitivity, and glitch tokens.</li>
+    </ul>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Always use the model's own tokenizer and <strong>chat template</strong> (<code>tokenizer.apply_chat_template</code>). Mismatched special tokens (BOS/EOS, &lt;|im_start|&gt;, [INST]) are the #1 cause of fine-tunes that ramble or never stop. Count tokens with the target tokenizer for cost and context budgeting — different families differ by 10–30%.</p></div>
+  </section>
+
+  <section>
+    <h2>Encoder vs Decoder vs Encoder-Decoder</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th></th><th>Encoder-only</th><th>Decoder-only</th><th>Encoder-decoder</th></tr></thead>
+      <tbody>
+        <tr><td>Examples</td><td>BERT, RoBERTa, DeBERTa, ModernBERT, most embedding/reranker models</td><td>GPT, Llama, Mistral, Qwen, Claude, Gemini (reported)</td><td>T5, Flan-T5, BART, Whisper, original Transformer</td></tr>
+        <tr><td>Attention</td><td>Bidirectional (sees whole input)</td><td>Causal (left-to-right)</td><td>Bidirectional encoder + causal decoder + cross-attention</td></tr>
+        <tr><td>Pre-training</td><td>Masked LM (+NSP in BERT)</td><td>Next-token prediction</td><td>Span corruption / denoising</td></tr>
+        <tr><td>Best for</td><td>Classification, NER, embeddings, reranking (cross-encoders)</td><td>Open generation, chat, reasoning, tool use, in-context learning</td><td>Translation, summarisation, ASR — input→output mapping</td></tr>
+        <tr><td>Why chosen</td><td>Cheap, fast, strong representations at small size</td><td>Single objective scales cleanly; KV cache-friendly; unifies all tasks as text-in/text-out</td><td>Efficient when input is long and output short; less common at frontier scale</td></tr>
+      </tbody>
+    </table></div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"In a RAG system I'd use all three ideas: an encoder (bi-encoder) for embeddings, an encoder cross-encoder for reranking, and a decoder-only LLM for generation. Decoder-only won for generation because next-token prediction scales simply and every task becomes text-in, text-out."</p></div>
+  </section>
+
+  <section>
+    <h2>Commercial vs Open-Weight Models</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Family</th><th>Vendor</th><th>Access / licence (verify per version)</th><th>Notes</th></tr></thead>
+      <tbody>
+        <tr><td>GPT (GPT-4o, GPT-4.1, GPT-5, o-series)</td><td>OpenAI</td><td>Closed, API only (also Azure OpenAI). gpt-oss-20b/120b (2025) are open-weight, Apache 2.0</td><td>Strong tool use / reasoning; data residency via Azure</td></tr>
+        <tr><td>Llama (3.1, 3.2, 3.3, 4)</td><td>Meta</td><td>Open weights under Llama Community License: not OSI open source; extra terms above ~700M MAU, acceptable-use policy, attribution</td><td>Huge ecosystem; 8B/70B/405B dense; Llama 4 is MoE</td></tr>
+        <tr><td>Mistral / Mixtral</td><td>Mistral AI</td><td>Many models Apache 2.0 (Mistral 7B, Mixtral, Small); some under research/commercial licences; premier models API-only</td><td>Efficient, EU vendor, sliding window, MoE pioneer</td></tr>
+        <tr><td>Qwen (2.5, 3)</td><td>Alibaba</td><td>Most sizes Apache 2.0; a few historically under Qwen licence</td><td>Strong multilingual/code/math; dense + MoE; wide size range (0.5B–235B)</td></tr>
+        <tr><td>Nemotron</td><td>NVIDIA</td><td>NVIDIA Open Model License (commercial use allowed); Llama-derived variants also inherit Llama terms</td><td>Often Llama/Qwen-derived, pruned/distilled, optimised for TensorRT-LLM/NIM; reward models</td></tr>
+        <tr><td>Others</td><td>DeepSeek, Google (Gemma), Microsoft (Phi)</td><td>DeepSeek V3/R1 MIT; Gemma own terms; Phi MIT</td><td>Strong reasoning (R1), small on-device models</td></tr>
+      </tbody>
+    </table></div>
+    <div class="grid">
+      <div class="card"><h4>Choose closed API when</h4><p>You need frontier quality fast, low ops burden, elastic scale, and the data policy (no-training, region, BAA) is acceptable.</p></div>
+      <div class="card"><h4>Choose open-weight when</h4><p>Data sovereignty/air-gap, cost at high steady volume, need to fine-tune deeply, latency control, or vendor-lock-in risk. You own GPUs, serving, eval, safety.</p></div>
+      <div class="card"><h4>Hybrid (common)</h4><p>Router: small open model for classification/extraction/high-volume, frontier API for hard reasoning. Abstract behind a gateway (LiteLLM etc.).</p></div>
+    </div>
+    <div class="callout warn"><span class="label">Gotcha</span><p>"Open-weight" ≠ "open source". Licences differ on commercial use, user thresholds, output use for training other models, and attribution. Always have legal review the exact version's licence — it can change between releases.</p></div>
+  </section>
+
+  <section>
+    <h2>Prompt Engineering vs RAG vs Fine-Tuning</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Need</th><th>Prompting</th><th>RAG</th><th>Fine-tuning</th></tr></thead>
+      <tbody>
+        <tr><td>Add/refresh factual knowledge</td><td>Only if it fits in context</td><td><strong>Best</strong> — update index, no retrain</td><td>Poor — hallucination risk, stale, can't delete</td></tr>
+        <tr><td>Citations / provenance / ACLs</td><td>No</td><td><strong>Yes</strong> — per-chunk source and permission filtering</td><td>No</td></tr>
+        <tr><td>Output format, tone, style</td><td>Good (few-shot, structured outputs)</td><td>No</td><td><strong>Best</strong> for consistency</td></tr>
+        <tr><td>New task/skill (domain classification, extraction, tool-calling schema)</td><td>OK with examples</td><td>Partial (retrieve examples)</td><td><strong>Best</strong></td></tr>
+        <tr><td>Reduce latency / cost</td><td>Long prompts cost more</td><td>Adds retrieval latency + tokens</td><td><strong>Best</strong> — distil into a small model, drop long prompts</td></tr>
+        <tr><td>Upfront effort</td><td>Hours</td><td>Days–weeks (pipeline, eval)</td><td>Weeks (data curation, training, eval, MLOps)</td></tr>
+        <tr><td>Data needed</td><td>A few examples</td><td>Your corpus</td><td>Hundreds–tens of thousands of high-quality labelled pairs</td></tr>
+      </tbody>
+    </table></div>
+    <div class="flow">Start ──► Prompt engineering + evals ──► good enough? ── yes ──► ship
+                    │ no
+                    ▼
+   Missing knowledge / freshness / citations? ── yes ──► RAG
+                    │ no (behaviour / format / cost problem)
+                    ▼
+   Fine-tune (LoRA/QLoRA SFT, then DPO for preference) ──► often combined: fine-tuned model + RAG</div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"RAG changes what the model knows at query time; fine-tuning changes how it behaves. I start with prompting and an eval set, add RAG for knowledge and freshness, and fine-tune only when I have a measured gap in format, style, or cost — typically distilling a frontier model's behaviour into a small open model. They compose: a RAFT-style fine-tune teaches the model to use retrieved context better."</p></div>
+  </section>
+
+  <section>
+    <h2>PEFT, LoRA &amp; QLoRA</h2>
+    <h3>Why PEFT</h3>
+    <p>Full fine-tuning in mixed precision with Adam needs ~16–18 bytes/param (weights + grads + fp32 master + 2 optimiser states): a 7B model ≈ 110–130 GB before activations. PEFT freezes the base and trains a tiny set of parameters, so memory, storage (MB-sized adapters) and multi-tenant serving all get cheap. Family: LoRA, QLoRA, DoRA, prefix/prompt tuning, IA³, adapters.</p>
+    <h3>LoRA math</h3>
+    <div class="flow">h = W₀·x + (α / r) · B·A·x
+
+W₀ : d × k   frozen
+A  : r × k   trainable, init random (Kaiming/Gaussian)
+B  : d × r   trainable, init ZERO  → ΔW = 0 at step 0 (starts exactly at base model)
+r ≪ min(d, k)   e.g. r = 8–64     trainable params per matrix = r·(d + k) instead of d·k
+After training: W = W₀ + (α/r)·BA  can be MERGED → zero extra inference latency</div>
+    <dl class="kv">
+      <dt>r (rank)</dt><dd>Capacity of the update. 8–16 for style/format; 32–128 for harder domain/task shifts. Higher r → more params, diminishing returns.</dd>
+      <dt>lora_alpha</dt><dd>Scaling; effective scale = α/r. Common: α = r or 2r. rsLoRA (<code>use_rslora=True</code>) uses α/√r so higher ranks stay stable.</dd>
+      <dt>target_modules</dt><dd>Which linear layers get adapters. Llama-style names: q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj. <code>"all-linear"</code> is a good default; attention-only is cheaper but weaker.</dd>
+      <dt>lora_dropout</dt><dd>0.0–0.1 regularisation on the adapter input.</dd>
+      <dt>Learning rate</dt><dd>Higher than full FT: ~1e-4 to 2e-4 is typical for LoRA (vs ~1e-5 to 2e-5 full FT).</dd>
+      <dt>Variants</dt><dd>DoRA (decompose into magnitude + direction, closer to full FT), LoRA+ (different LR for A and B), PiSSA (init from SVD).</dd>
+    </dl>
+    <h3>QLoRA</h3>
+    <ul>
+      <li><strong>4-bit NF4</strong> base weights: NormalFloat4 quantiles are information-theoretically optimal for normally distributed weights. Weights are dequantised to bf16 on the fly for matmuls; gradients flow through to LoRA adapters in bf16.</li>
+      <li><strong>Double quantisation</strong>: quantise the per-block quantisation constants themselves (fp32 → 8-bit), saving ~0.37 bits/param (~3 GB on a 65B model).</li>
+      <li><strong>Paged optimizers</strong>: optimiser states in NVIDIA unified memory, paged to CPU RAM on memory spikes (long sequences) instead of OOM.</li>
+      <li>Result (original paper): fine-tune a 65B model on a single 48 GB GPU; 7–8B fits on a 16–24 GB consumer card. Cost: ~20–40% slower training than bf16 LoRA due to dequantisation.</li>
+    </ul>
+    <pre><code class="language-python">import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+from peft import LoraConfig, prepare_model_for_kbit_training
+
+model_id = "meta-llama/Llama-3.1-8B-Instruct"
+
+bnb = BitsAndBytesConfig(
+    load_in_4bit=True,
+    bnb_4bit_quant_type="nf4",             # NormalFloat4
+    bnb_4bit_use_double_quant=True,        # quantise the quant constants
+    bnb_4bit_compute_dtype=torch.bfloat16, # matmuls in bf16
+)
+model = AutoModelForCausalLM.from_pretrained(
+    model_id, quantization_config=bnb, device_map="auto",
+    attn_implementation="sdpa",            # or "flash_attention_2" if installed
+)
+model = prepare_model_for_kbit_training(model)  # grad checkpointing, casts norms
+tokenizer = AutoTokenizer.from_pretrained(model_id)
+
+lora = LoraConfig(
+    r=16, lora_alpha=32, lora_dropout=0.05,
+    target_modules="all-linear",           # or ["q_proj","k_proj","v_proj","o_proj",...]
+    task_type="CAUSAL_LM",
+)</code></pre>
+    <h3>SFT with trl</h3>
+    <pre><code class="language-python">from datasets import load_dataset
+from trl import SFTConfig, SFTTrainer
+
+ds = load_dataset("json", data_files="train.jsonl")["train"]   # {"messages": [...]} chat format
+
+args = SFTConfig(
+    output_dir="out/llama-sft-lora",
+    per_device_train_batch_size=4,
+    gradient_accumulation_steps=4,
+    learning_rate=2e-4,
+    num_train_epochs=2,
+    max_length=2048,             # older trl: max_seq_length
+    packing=True,                # pack short samples into full sequences
+    bf16=True,
+    gradient_checkpointing=True,
+    optim="paged_adamw_8bit",    # QLoRA paged optimizer
+    logging_steps=10,
+)
+trainer = SFTTrainer(
+    model=model, args=args, train_dataset=ds,
+    peft_config=lora,
+    processing_class=tokenizer,  # older trl: tokenizer=
+)
+trainer.train()
+trainer.save_model()             # saves adapter only (MBs)
+# Later: PeftModel.from_pretrained(base, path).merge_and_unload() for a merged bf16 model</code></pre>
+    <div class="callout tip"><span class="label">Tip</span><p>trl's API moves quickly (argument renames across 0.x releases). Say "SFTConfig/SFTTrainer with a peft_config" and note to check the installed version. Conversational datasets with a <code>messages</code> column get the chat template applied automatically; by default newer trl versions can compute loss on completions only (assistant turns) — verify, because training on prompt tokens wastes capacity.</p></div>
+    <h3>Preference tuning: DPO and friends</h3>
+    <ul>
+      <li><strong>RLHF (PPO)</strong>: train reward model on human preferences, then RL with KL penalty to the SFT model. Powerful, complex, unstable, 4 models in memory.</li>
+      <li><strong>DPO</strong>: closed-form reformulation — directly optimise the policy on (prompt, chosen, rejected) pairs with a frozen reference model; β (~0.1) controls deviation from reference. No reward model, no sampling. <code>DPOTrainer</code> + <code>DPOConfig(beta=0.1)</code> in trl, works with peft adapters (reference = adapter disabled).</li>
+      <li><strong>ORPO / KTO / SimPO</strong>: reference-free or unpaired variants. <strong>GRPO</strong> (DeepSeek-R1, <code>GRPOTrainer</code>): RL with group-relative advantages and verifiable rewards for reasoning.</li>
+      <li>Typical pipeline: SFT → DPO (or GRPO for verifiable tasks) → eval → merge/quantise → serve.</li>
+    </ul>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Fine-tuning failures are usually data, not hyperparameters: duplicates, inconsistent formats, wrong chat template, label leakage, or training on prompt tokens. Watch for <strong>catastrophic forgetting</strong> (measure general benchmarks too) and <strong>safety regression</strong> — even benign fine-tunes can erode refusal behaviour. Hold out an eval set before you start.</p></div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"LoRA learns a low-rank update ΔW = BA on frozen weights, with B zero-initialised so training starts at the base model. QLoRA adds a 4-bit NF4 frozen base, double quantisation and paged optimisers, so an 8B model fine-tunes on a single 24 GB GPU. At serve time I either merge the adapter or use multi-LoRA serving in vLLM to host many tenants on one base."</p></div>
+  </section>
+
+  <section>
+    <h2>Inference Phases: Prefill vs Decode</h2>
+    <div class="flow">Request ──► [queue] ──► PREFILL: process all prompt tokens in parallel, build KV cache ──► token 1   (TTFT)
+                             └─► DECODE: 1 token/step per sequence, read ALL weights + KV each step ──► token 2..N  (ITL each)
+E2E latency ≈ TTFT + (N_output − 1) × ITL</div>
+    <div class="table-wrap"><table>
+      <thead><tr><th></th><th>Prefill</th><th>Decode</th></tr></thead>
+      <tbody>
+        <tr><td>Work</td><td>Matrix-matrix (many tokens at once)</td><td>Matrix-vector per sequence (batched → small matmuls)</td></tr>
+        <tr><td>Bound by</td><td><strong>Compute</strong> (FLOPs, ~2 × params × prompt tokens)</td><td><strong>Memory bandwidth</strong> (bytes of weights + KV read per step)</td></tr>
+        <tr><td>Metric</td><td>TTFT</td><td>ITL / TPOT, tokens/s</td></tr>
+        <tr><td>Scales with</td><td>Prompt length (attention part quadratic)</td><td>Model bytes, context length (KV reads), batch</td></tr>
+      </tbody>
+    </table></div>
+    <p><strong>Back-of-envelope decode ceiling (batch 1)</strong>: tokens/s ≈ memory bandwidth ÷ model bytes. H100 SXM ≈ 3.35 TB/s; an 8B model in bf16 = 16 GB → ~200 tok/s theoretical max; in INT4 (~5 GB) → much higher. Batching amortises the same weight read across many sequences — that's why throughput scales with batch until compute or KV memory runs out.</p>
+    <div class="callout tip"><span class="label">Tip</span><p>Disaggregated serving (separate prefill and decode GPU pools, transferring KV between them — e.g. NVIDIA Dynamo, llm-d, vLLM/SGLang disaggregation) is the 2025–26 answer when TTFT and ITL SLOs conflict at scale.</p></div>
+  </section>
+
+  <section>
+    <h2>KV Cache &amp; Memory Math</h2>
+    <p>During decode, each new token's attention needs K and V for all previous tokens. Caching them avoids recomputing the whole prefix each step (O(n) instead of O(n²) per token), at the cost of memory that grows linearly with sequence length and batch.</p>
+    <div class="flow">KV bytes = 2 (K and V) × n_layers × n_kv_heads × head_dim × seq_len × batch × bytes_per_elem</div>
+    <h3>Worked example</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Model (fp16/bf16 = 2 bytes)</th><th>Layers</th><th>KV heads</th><th>head_dim</th><th>Per token</th><th>8K ctx, batch 1</th><th>8K ctx, batch 32</th></tr></thead>
+      <tbody>
+        <tr><td>Llama-3-8B (GQA)</td><td>32</td><td>8</td><td>128</td><td>2×32×8×128×2 = 131,072 B = <strong>128 KiB</strong></td><td>1 GiB</td><td>32 GiB</td></tr>
+        <tr><td>Same model if MHA (32 KV heads)</td><td>32</td><td>32</td><td>128</td><td>512 KiB</td><td>4 GiB</td><td>128 GiB</td></tr>
+        <tr><td>Llama-3-70B (GQA)</td><td>80</td><td>8</td><td>128</td><td>2×80×8×128×2 = <strong>320 KiB</strong></td><td>2.5 GiB</td><td>80 GiB</td></tr>
+      </tbody>
+    </table></div>
+    <p>Llama-3-70B at 128K context: 320 KiB × 131,072 ≈ <strong>40 GiB per sequence</strong> — on top of ~140 GB of bf16 weights. FP8 KV cache halves it.</p>
+    <dl class="kv">
+      <dt>Weight memory</dt><dd>params × bytes: 70B × 2 = 140 GB (bf16), ~70 GB (FP8/INT8), ~35–40 GB (INT4 incl. scales).</dd>
+      <dt>Capacity planning</dt><dd>Free KV memory = GPU mem × utilisation − weights − activations/overhead. Max concurrent tokens = free ÷ bytes-per-token. vLLM logs this at startup ("# GPU blocks", "maximum concurrency").</dd>
+      <dt>Levers</dt><dd>GQA/MLA (architecture), FP8 KV cache, shorter max_model_len, prefix sharing, tensor parallelism (splits KV heads across GPUs), offload to CPU (LMCache etc.).</dd>
+    </dl>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"KV cache is 2 × layers × KV heads × head dim × tokens × bytes. For Llama-3-8B that's 128 KiB per token in bf16, so 32 concurrent 8K-token requests need 32 GiB just for cache — more than the 16 GB of weights. Concurrency is a KV-memory problem, which is why PagedAttention, GQA and FP8 KV matter."</p></div>
+  </section>
+
+  <section>
+    <h2>Serving Techniques: vLLM &amp; Friends</h2>
+    <h3>PagedAttention</h3>
+    <p>Naive servers pre-allocate contiguous KV for max length per request → 60–80% waste from internal/external fragmentation (vLLM paper). PagedAttention stores KV in fixed-size <strong>blocks</strong> (default 16 tokens) mapped by a per-sequence <strong>block table</strong>, like OS virtual memory. Waste drops to under ~4% (last partial block), so batch sizes and throughput rise substantially (paper: 2–4× vs prior systems).</p>
+    <ul>
+      <li>Blocks can be <strong>shared copy-on-write</strong>: parallel sampling (n &gt; 1), beam search, and common prefixes reuse the same physical blocks.</li>
+      <li>On memory pressure, sequences are preempted (recompute or swap).</li>
+    </ul>
+    <h3>Continuous (in-flight) batching</h3>
+    <p>Static batching waits for the whole batch to finish (short requests idle behind long ones). Continuous batching schedules at <strong>iteration level</strong> (Orca): finished sequences leave and new ones join every decode step. Biggest single throughput win for LLM serving; standard in vLLM, TGI, TensorRT-LLM, SGLang.</p>
+    <h3>Prefix caching</h3>
+    <p>Hash KV blocks by their token content; requests sharing a prefix (system prompt, few-shot examples, multi-turn history, RAG doc) skip prefill for the cached part → big TTFT and cost win. vLLM: Automatic Prefix Caching (on by default in the V1 engine); SGLang: RadixAttention. Put stable content first, variable content last to maximise hits. Same idea as provider "prompt caching" discounts.</p>
+    <h3>Chunked prefill</h3>
+    <p>Split long prompts into chunks (token budget per step, <code>max_num_batched_tokens</code>) and co-schedule them with ongoing decodes. Prevents a 50K-token prompt from stalling everyone's decode (smooths ITL / tail latency) and improves GPU utilisation. Trade-off: a long prompt's own TTFT may rise slightly; tune the token budget (bigger → better TTFT/throughput, smaller → better ITL).</p>
+    <h3>Speculative decoding</h3>
+    <p>A cheap drafter proposes k tokens; the target model verifies all k in one forward pass (prefill-like, compute-cheap since decode is memory-bound); accept the longest agreeing prefix via rejection sampling — output distribution is <strong>identical</strong> to the target model. Speed-up 1.5–3× depending on acceptance rate.</p>
+    <ul>
+      <li>Drafters: small same-family model, n-gram / prompt-lookup (great for RAG/code edits that copy input), Medusa heads, EAGLE/EAGLE-3 (feature-level draft head), MTP heads (DeepSeek-V3).</li>
+      <li>Wins most at <strong>low batch</strong> (latency-sensitive); at high batch GPUs are already compute-saturated and gains shrink or reverse.</li>
+    </ul>
+    <h3>Other techniques</h3>
+    <dl class="kv">
+      <dt>Tensor parallelism</dt><dd>Split each layer's matrices across GPUs (NVLink needed); lowers per-token latency and adds memory. Pipeline parallelism splits layers across nodes (throughput, adds bubbles).</dd>
+      <dt>Multi-LoRA serving</dt><dd>One base model, many adapters hot-swapped per request (vLLM <code>--enable-lora</code>, S-LoRA/Punica kernels).</dd>
+      <dt>Structured output</dt><dd>Grammar/JSON-schema constrained decoding (xgrammar, outlines) — guarantees parseable output.</dd>
+      <dt>CUDA graphs / torch.compile</dt><dd>Cut kernel-launch overhead in decode.</dd>
+    </dl>
+    <pre><code># vLLM OpenAI-compatible server (flags vary by version — check `vllm serve --help`)
+vllm serve Qwen/Qwen2.5-7B-Instruct-AWQ \
+  --quantization awq \
+  --max-model-len 16384 \
+  --gpu-memory-utilization 0.90 \
+  --max-num-seqs 128 \
+  --max-num-batched-tokens 8192 \
+  --enable-prefix-caching \
+  --kv-cache-dtype fp8 \
+  --tensor-parallel-size 1</code></pre>
+    <pre><code class="language-python">from vllm import LLM, SamplingParams
+
+llm = LLM(model="meta-llama/Llama-3.1-8B-Instruct",
+          gpu_memory_utilization=0.9, max_model_len=8192,
+          enable_prefix_caching=True)
+params = SamplingParams(temperature=0.2, max_tokens=256)
+outs = llm.chat([[{"role": "user", "content": "Explain PagedAttention in 2 lines."}]], params)
+print(outs[0].outputs[0].text)</code></pre>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Engine</th><th>Strength</th></tr></thead>
+      <tbody>
+        <tr><td>vLLM</td><td>De facto open standard; PagedAttention, broad model/quant support, OpenAI API, multi-LoRA</td></tr>
+        <tr><td>SGLang</td><td>RadixAttention prefix reuse, fast structured output, strong for agentic/multi-call workloads and DeepSeek-style MoE</td></tr>
+        <tr><td>TensorRT-LLM (+ Triton / Dynamo / NIM)</td><td>Peak NVIDIA performance, FP8/FP4, in-flight batching; more build complexity</td></tr>
+        <tr><td>TGI</td><td>Hugging Face server (now in maintenance mode — HF points users to vLLM/SGLang)</td></tr>
+        <tr><td>llama.cpp / Ollama</td><td>GGUF, CPU/Apple Silicon/edge, local dev</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
+  <section>
+    <h2>Quantization: AWQ, GPTQ, INT8, FP8</h2>
+    <p>Quantisation stores weights (and optionally activations / KV) in fewer bits. Since decode is memory-bound, fewer weight bytes ≈ proportionally faster decode and more room for KV cache. Weights-only (W4A16, W8A16) speed up memory-bound decode; W8A8 (INT8/FP8) also speeds compute-bound prefill because the matmul itself runs in low precision on tensor cores.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Method</th><th>Type</th><th>How</th><th>Quality</th><th>Best for</th></tr></thead>
+      <tbody>
+        <tr><td>GPTQ</td><td>Weight-only INT4/INT3 (W4A16), post-training</td><td>Layer-wise, uses approximate second-order (Hessian) info from calibration data to quantise columns and compensate error in remaining weights</td><td>Good at 4-bit; group size 128 typical</td><td>GPU serving, memory-bound decode, small batch</td></tr>
+        <tr><td>AWQ</td><td>Weight-only INT4 (W4A16), post-training</td><td>Activation-aware: finds the ~1% salient channels (large activations) and scales them up before quantising to protect them; no backprop</td><td>Usually ≥ GPTQ, robust, less calibration overfit</td><td>Same; very popular checkpoints (…-AWQ) in vLLM</td></tr>
+        <tr><td>bitsandbytes NF4 / LLM.int8()</td><td>Weight-only 4/8-bit, on-the-fly</td><td>NF4 quantiles; int8 with fp16 outlier decomposition</td><td>Good</td><td>QLoRA training, quick experiments; slower for production serving</td></tr>
+        <tr><td>INT8 W8A8 (SmoothQuant)</td><td>Weights + activations INT8</td><td>Migrates activation outliers into weights via per-channel scaling so both quantise well</td><td>Near-lossless at 8-bit</td><td>Ampere (A100) and older GPUs, high-throughput batch</td></tr>
+        <tr><td>FP8 (E4M3)</td><td>W8A8 floating point (+ FP8 KV cache)</td><td>Per-tensor/per-channel scales; dynamic or static activation scales; native tensor-core support</td><td>Near-lossless for most LLMs</td><td><strong>Hopper (H100/H200), Ada (L4/L40S), Blackwell</strong>; default choice there, ~2× vs bf16 compute</td></tr>
+        <tr><td>FP4 (NVFP4 / MXFP4)</td><td>4-bit float with micro-scaling</td><td>Block scales (16/32 elems)</td><td>Good with care/QAT</td><td>Blackwell (B200/GB200); gpt-oss ships MXFP4 MoE weights</td></tr>
+        <tr><td>GGUF (Q4_K_M etc.)</td><td>Weight-only k-quants</td><td>llama.cpp formats</td><td>Varies by level</td><td>CPU, Mac, edge</td></tr>
+      </tbody>
+    </table></div>
+    <ul>
+      <li>Tools: <strong>llm-compressor</strong> (vLLM project; GPTQ, AWQ, SmoothQuant, FP8 → compressed-tensors format), AutoAWQ (archived/deprecated in favour of llm-compressor), NVIDIA ModelOpt (TensorRT-LLM).</li>
+      <li>Rough ordering of quality loss: FP8 ≈ INT8 W8A8 &lt; AWQ/GPTQ INT4 &lt; 3-bit. Larger models tolerate quantisation better than small ones.</li>
+      <li>QAT (quantisation-aware training) recovers quality at 4-bit; PTQ needs only calibration data (~128–512 samples).</li>
+    </ul>
+    <div class="callout warn"><span class="label">Gotcha</span><p>INT4 weight-only can be <em>slower</em> than FP16 at large batch: dequantisation overhead plus the workload becoming compute-bound. Quantised models can also regress on specific skills (math, code, long context, multilingual) while headline benchmarks look fine — evaluate on your own task set, and calibrate with in-domain data.</p></div>
+  </section>
+
+  <section>
+    <h2>TTFT vs ITL vs Throughput</h2>
+    <dl class="kv">
+      <dt>TTFT</dt><dd>Time-To-First-Token: queueing + prefill (+ network). Dominates perceived responsiveness in chat/streaming. Typical interactive target: under ~0.5–1 s.</dd>
+      <dt>ITL / TPOT</dt><dd>Inter-Token Latency / Time-Per-Output-Token: average gap between streamed tokens in decode. ~20–50 ms (20–50 tok/s) reads as smooth; reading speed is ~5–10 tok/s.</dd>
+      <dt>E2E latency</dt><dd>TTFT + (output_tokens − 1) × ITL. For agents (many sequential calls, no streaming to user) E2E and output length matter most.</dd>
+      <dt>Throughput</dt><dd>Total output tokens/s per GPU (or requests/s). Drives cost per token. "Goodput" = throughput that meets SLOs.</dd>
+    </dl>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Knob</th><th>TTFT</th><th>ITL</th><th>Throughput</th></tr></thead>
+      <tbody>
+        <tr><td>Prefix caching</td><td>↓↓ (skip cached prefill)</td><td>—</td><td>↑</td></tr>
+        <tr><td>Shorter prompts / fewer RAG chunks</td><td>↓↓</td><td>↓ slightly (less KV to read)</td><td>↑</td></tr>
+        <tr><td>Larger batch / max_num_seqs</td><td>↑ (queueing, shared steps)</td><td>↑</td><td>↑↑</td></tr>
+        <tr><td>Chunked prefill (smaller chunk)</td><td>↑ slightly for long prompts</td><td>↓ (no decode stalls, better p99)</td><td>↑</td></tr>
+        <tr><td>Tensor parallelism</td><td>↓</td><td>↓</td><td>per-GPU may ↓ (comm overhead)</td></tr>
+        <tr><td>Weight-only INT4 (AWQ/GPTQ)</td><td>~ / slight ↑</td><td>↓↓ at low batch</td><td>↑ (more KV room)</td></tr>
+        <tr><td>FP8 W8A8</td><td>↓ (faster matmuls)</td><td>↓</td><td>↑↑</td></tr>
+        <tr><td>Speculative decoding</td><td>— / slight ↑</td><td>↓↓ at low batch</td><td>↓ or ~ at high batch</td></tr>
+        <tr><td>Disaggregated prefill/decode</td><td>↓ (dedicated prefill)</td><td>↓ (no interference)</td><td>↑ at scale</td></tr>
+        <tr><td>Smaller / distilled model</td><td>↓</td><td>↓</td><td>↑↑</td></tr>
+        <tr><td>Limit max output tokens / concise prompts</td><td>—</td><td>—</td><td>↑ (E2E ↓↓)</td></tr>
+      </tbody>
+    </table></div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"TTFT is prefill plus queueing, so it's compute-bound and scales with prompt length — I attack it with prefix caching, shorter context, and enough capacity to avoid queueing. ITL is decode, memory-bandwidth bound — quantisation, speculative decoding, and smaller batches help. Throughput wants big batches, which hurts ITL, so I pick the batch size that maximises goodput under the p95 SLOs."</p></div>
+    <div class="callout tip"><span class="label">Tip</span><p>Benchmark with realistic input/output length distributions and concurrency (e.g. <code>vllm bench serve</code>, GenAI-Perf, LLMPerf). Report p50/p95/p99 TTFT and ITL, not averages; plot throughput vs latency curves across concurrency levels to find the knee.</p></div>
+  </section>
+
+  <section>
+    <h2>Interview Q&amp;A</h2>
+    <details class="qa"><summary>Why do we divide by √d<sub>k</sub> in attention? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>With roughly unit-variance, independent components, the dot product q·k has variance d<sub>k</sub>. For d<sub>k</sub> = 128, logits have std ~11, which pushes softmax towards one-hot outputs where gradients vanish. Dividing by √d<sub>k</sub> brings the variance back to ~1, keeping softmax in a well-conditioned range for stable training. It's a temperature fixed by dimension.</p></div>
+    </details>
+    <details class="qa"><summary>What is the computational complexity of self-attention and how do we mitigate it? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>O(n²·d) time and naive O(n²) memory per layer because every token scores against every other. Mitigations: FlashAttention (exact, O(n) memory, IO-aware, still O(n²) FLOPs); sliding-window/local attention (Mistral); sparse patterns; linear-attention/state-space hybrids (Mamba, Jamba) that trade some recall; and at inference the KV cache, which makes each decode step O(n) rather than recomputing the prefix. Architecturally, RAG or summarisation often beats stuffing huge contexts.</p></div>
+    </details>
+    <details class="qa"><summary>Explain multi-head attention and the causal mask. <span class="tag">Basics</span></summary>
+      <div class="answer"><p>Multi-head attention runs h attention operations in parallel on d<sub>model</sub>/h-sized projections, letting different heads specialise (positional, syntactic, coreference), then concatenates and projects with W<sub>O</sub> — same cost as one wide head. The causal mask sets scores for future positions to −∞ before softmax so token i only attends to ≤ i. This lets you train on all positions of a sequence in parallel with teacher forcing while matching autoregressive generation at inference.</p></div>
+    </details>
+    <details class="qa"><summary>What's the difference between MHA, MQA and GQA, and why does it matter for serving? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>MHA has one K/V head per query head; MQA shares one K/V head across all query heads; GQA shares each K/V head across a group (e.g. 32 query heads, 8 KV heads). KV cache size scales with KV heads, so GQA cuts it 4× in that example and MQA up to h×. Since decode reads the whole KV cache each step and KV memory caps concurrency, GQA gives higher batch sizes and lower ITL at long context with quality close to MHA — that's why Llama 3, Mistral, and Qwen use it. MQA loses more quality; DeepSeek's MLA compresses further with a low-rank latent.</p></div>
+    </details>
+    <details class="qa"><summary>How does RoPE work, and how would you extend a 8K model to 32K+? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>RoPE rotates pairs of query/key dimensions by an angle proportional to position, with geometrically spaced frequencies; the dot product then depends only on the relative offset. Beyond the trained length, low-frequency dims see unseen angles and attention degrades. Extensions: linear position interpolation (squash positions), NTK-aware (raise base), and YaRN (interpolate only low-frequency dims, keep high-frequency ones, plus attention temperature). In practice set rope_scaling in the config (e.g. YaRN factor 4) and do a short continued pre-training/fine-tune on long documents, then validate with long-context evals (needle tests are necessary but not sufficient). Budget for the KV cache and TTFT growth.</p></div>
+    </details>
+    <details class="qa"><summary>What does FlashAttention actually optimise? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>Memory traffic, not FLOPs. Standard attention materialises the n×n matrix in HBM and makes several passes over it. FlashAttention tiles Q/K/V into on-chip SRAM, computes softmax incrementally with running max/sum (online softmax), fuses the whole operation into one kernel, and recomputes in backward instead of storing attention. Result: exact output, O(n) memory, 2–4× wall-clock speed-up, enabling longer contexts in training. FA-3 exploits Hopper features (async TMA, FP8).</p></div>
+    </details>
+    <details class="qa"><summary>BPE vs SentencePiece vs WordPiece — and why care as an architect? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>BPE greedily merges frequent pairs (byte-level in GPT/Llama 3, so no OOV). WordPiece (BERT) merges by likelihood gain and uses ## continuations. SentencePiece is a library that trains BPE or Unigram directly on raw text with whitespace as a symbol, so it's language-agnostic (Llama 2, T5). Architect relevance: token counts drive cost, latency and context budgets and vary by language and model family; tokenizer and chat template mismatches break fine-tunes; vocab size trades sequence length against embedding/softmax size.</p></div>
+    </details>
+    <details class="qa"><summary>When would you choose an encoder model over a decoder LLM? <span class="tag">Architect</span></summary>
+      <div class="answer"><p>For classification, NER, routing, embeddings and reranking at high volume: a fine-tuned DeBERTa/ModernBERT-sized model (100–400M params) runs on CPU or a small GPU with millisecond latency, is cheap, deterministic, and often more accurate than prompting an LLM for narrow labels. Bidirectional attention gives better representations per parameter. Use a decoder LLM when you need generation, reasoning, open-ended instructions, or few-shot flexibility without labelled data. A common pattern: LLM labels data → distil into an encoder classifier.</p></div>
+    </details>
+    <details class="qa"><summary>Client wants the model to "know" their 50,000 internal policy documents. Fine-tune or RAG? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>RAG. Facts change, need citations and per-user access control, and must be removable — fine-tuning gives none of these and tends to hallucinate plausible-sounding blends. Fine-tuning is appropriate on top if the model needs a house style, a specific output schema, domain jargon understanding, or better use of retrieved context (RAFT-style training with distractor docs). Also consider fine-tuning the embedding model or reranker on domain query–doc pairs, which often gives bigger retrieval gains than tuning the generator.</p></div>
+    </details>
+    <details class="qa"><summary>Walk me through LoRA's maths and its key hyperparameters. <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>For a frozen weight W₀ (d×k), LoRA learns ΔW = BA with B (d×r) and A (r×k), r ≪ d,k; forward is W₀x + (α/r)BAx. B is zero-initialised so the model starts identical to the base. Trainable params per matrix drop from d·k to r(d+k) — e.g. 4096×4096 at r=16 is 131K vs 16.8M. Hyperparameters: r (capacity, 8–64), lora_alpha (scale, often r or 2r; rsLoRA uses α/√r), target_modules (attention projections and MLP; "all-linear" is a strong default), dropout, and a higher LR (~1e-4–2e-4). Adapters can be merged for zero inference overhead or served dynamically.</p></div>
+    </details>
+    <details class="qa"><summary>What makes QLoRA work, and what does it cost? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><ul>
+        <li>4-bit NF4 frozen base (quantiles of a normal distribution, matched to weight distribution), dequantised to bf16 per matmul.</li>
+        <li>Double quantisation of the per-block scaling constants (~0.37 bits/param saved).</li>
+        <li>Paged optimisers using unified memory to survive memory spikes.</li>
+        <li>LoRA adapters in bf16 receive gradients through the dequantised weights.</li>
+      </ul><p>Cost: ~20–40% slower than bf16 LoRA, slight quality gap in some cases, and if you merge into a 4-bit base you get rounding issues — merge into the bf16 base, then quantise for serving (AWQ/GPTQ/FP8).</p></div>
+    </details>
+    <details class="qa"><summary>SFT vs DPO vs RLHF — when do you use each? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>SFT teaches the format and task from demonstrations (prompt → ideal answer); always first. DPO aligns to preferences from (chosen, rejected) pairs without a reward model or RL loop — use it when "better vs worse" is easier to label than "ideal", e.g. tone, conciseness, refusing correctly. PPO-based RLHF is more flexible but complex and unstable; GRPO-style RL with verifiable rewards (unit tests, exact answers) is the current approach for reasoning. In trl: SFTTrainer → DPOTrainer (beta ~0.1) → GRPOTrainer, all accepting a peft_config.</p></div>
+    </details>
+    <details class="qa"><summary>Your LoRA fine-tune never stops generating and repeats itself. Diagnose. <span class="tag senior">Scenario</span></summary>
+      <div class="answer"><ul>
+        <li>Chat template / EOS: training data formatted without the model's chat template or missing the EOS token, so the model never learned to stop. Check <code>apply_chat_template</code> output and that pad_token ≠ eos_token masking didn't remove EOS from labels.</li>
+        <li>Inference mismatch: serving with a different template or stop tokens than training.</li>
+        <li>Packing without proper separators/attention boundaries.</li>
+        <li>Overfitting on repetitive data (too many epochs, high LR) — check eval loss.</li>
+        <li>Generation params: temperature 0 with no repetition penalty on a small model.</li>
+      </ul></div>
+    </details>
+    <details class="qa"><summary>Compute the KV cache for Llama-3-70B serving 16 users at 32K context in bf16. <span class="tag senior">Scenario</span></summary>
+      <div class="answer"><p>Per token: 2 × 80 layers × 8 KV heads × 128 head_dim × 2 bytes = 327,680 B = 320 KiB. 32K tokens → 320 KiB × 32,768 = 10 GiB per user; × 16 = 160 GiB. Plus ~140 GB of bf16 weights → ~300 GB, i.e. at least 4× H100 80GB with TP=4, realistically more headroom. Options: FP8 weights (70 GB) + FP8 KV (80 GiB) fits on 2× H100/1–2× H200; prefix caching if users share context; cap max_model_len to the real p99 need.</p></div>
+    </details>
+    <details class="qa"><summary>Explain PagedAttention and continuous batching. Why do they give such large throughput gains? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>Without paging, servers reserve contiguous KV for the maximum length per request, wasting most of it; PagedAttention allocates fixed-size blocks on demand via a block table, so waste is under a block per sequence and blocks can be shared (copy-on-write) across samples or prefixes. Continuous batching admits and evicts sequences every decode iteration instead of waiting for the slowest request in a static batch. Together they keep the GPU's batch full with as many sequences as KV memory allows, and since decode is memory-bound, larger batches amortise each weight read across more tokens — multiple-times throughput at the same hardware.</p></div>
+    </details>
+    <details class="qa"><summary>How does speculative decoding preserve output quality, and when does it not help? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>A drafter proposes k tokens; the target model scores all k positions in one forward pass. Each draft token is accepted with probability min(1, p<sub>target</sub>/p<sub>draft</sub>), and on rejection a token is resampled from the corrected residual distribution, so the output is distributionally identical to sampling from the target alone (exact match for greedy). It helps when decode is memory-bound and the acceptance rate is high (predictable text, copying from context, code). It helps less or hurts at high batch sizes (GPU already compute-saturated), with poor drafters (low acceptance), or when drafter overhead and extra memory outweigh savings.</p></div>
+    </details>
+    <details class="qa"><summary>AWQ vs GPTQ vs FP8 — which would you pick for an H100 deployment? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>On H100 my default is FP8 W8A8 (plus FP8 KV cache): near-lossless, native tensor-core support, halves memory, and speeds both prefill and decode — good for high-throughput serving. If memory is the binding constraint (fit 70B on one GPU) or I'm latency-focused at low batch, INT4 weight-only via AWQ (robust, activation-aware) or GPTQ (Hessian-based) cuts weight bytes 4× and accelerates memory-bound decode, at slightly higher quality risk and weaker large-batch performance. On A100 (no FP8) I'd consider INT8 SmoothQuant or AWQ. Either way: evaluate on task-specific evals, not just perplexity.</p></div>
+    </details>
+    <details class="qa"><summary>Users complain chat feels slow: TTFT p95 is 4 s, ITL is fine. What do you do? <span class="tag senior">Scenario</span></summary>
+      <div class="answer"><ul>
+        <li>Break down TTFT: queueing vs prefill. Check scheduler metrics (waiting requests, KV utilisation, preemptions).</li>
+        <li>If queueing: add replicas/autoscale on queue depth, reduce max_num_seqs contention, route by prefix for cache affinity.</li>
+        <li>If prefill: prompts are probably long — enable/verify prefix caching (stable system prompt and tools first), trim RAG context (rerank, fewer chunks), compress history.</li>
+        <li>Tune chunked-prefill token budget; consider FP8 for faster prefill, TP for long prompts, or disaggregated prefill at scale.</li>
+        <li>Stream tokens and show progress; measure again at p95/p99.</li>
+      </ul></div>
+    </details>
+    <details class="qa"><summary>Throughput is low and GPU utilisation is ~30% on your vLLM cluster. Why? <span class="tag senior">Scenario</span></summary>
+      <div class="answer"><p>Likely causes: too little concurrency (clients sending sequentially — agents often do), max_num_seqs or KV memory too small (check "GPU blocks" and preemption logs; raise gpu_memory_utilization, lower max_model_len, use FP8 KV), overly large TP for a small model (communication-bound), CPU bottlenecks (tokenisation, detokenisation, Python-side guided decoding), or very long prompts blocking without chunked prefill. Fix by batching requests client-side, right-sizing TP vs replicas (often more single-GPU replicas beats TP for small models), enabling prefix caching, and benchmarking at realistic concurrency.</p></div>
+    </details>
+    <details class="qa"><summary>Design a platform to serve 200 customer-specific fine-tuned variants of one 8B model. <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>Don't deploy 200 merged models. Train per-tenant LoRA adapters (same base, same target modules/rank budget), store them in an artifact registry with versioning and eval gates, and serve with multi-LoRA (vLLM <code>--enable-lora</code>, max_loras / max_lora_rank, adapters loaded from disk/S3 on demand with LRU). Requests carry the adapter name; the gateway handles auth, rate limits and routing with adapter affinity to keep hot adapters resident. Base can be FP8; adapters stay bf16. Monitor per-tenant latency/quality, and fall back to the base model if an adapter fails to load. Cost: one GPU pool, near-base throughput with small adapter overhead.</p></div>
+    </details>
+    <details class="qa"><summary>Open-weight vs closed API for a regulated bank — how do you decide? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>Criteria: data residency and contractual guarantees (no training, retention, region), quality needed on the task (eval both), volume and cost curve (APIs win at low/spiky volume; self-hosting wins at steady high utilisation), latency control, fine-tuning depth, licence terms, and team ops maturity (GPUs, serving, patching, red-teaming). Often the answer is hybrid behind a model gateway: a self-hosted open model (Llama/Qwen/Mistral, licence reviewed) for PII-heavy, high-volume extraction; a private-endpoint frontier model (e.g. Azure OpenAI, Bedrock) for complex reasoning — with the same evals, guardrails and logging across both.</p></div>
+    </details>
+    <details class="qa"><summary>Does MoE make inference cheaper? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>Per-token compute yes — only active params (e.g. ~13B of Mixtral's ~47B) do FLOPs, so it approaches the quality of a much larger dense model at a smaller model's compute. Memory no — all experts must be loaded, so VRAM is set by total params. At low batch, decode may touch many experts' weights, reducing the bandwidth advantage; at high batch with expert parallelism it shines. Also adds routing load-imbalance and all-to-all communication overhead across GPUs. Good for large-scale serving; less attractive for single-GPU or edge.</p></div>
+    </details>
+  </section>
+
+  <section>
+    <h2>Last-minute cheat sheet</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Item</th><th>Remember</th></tr></thead>
+      <tbody>
+        <tr><td>Attention</td><td>softmax(QKᵀ/√d<sub>k</sub> + mask)V; O(n²) in seq length; √d<sub>k</sub> keeps logit variance ≈ 1</td></tr>
+        <tr><td>Llama-3-8B shape</td><td>32 layers, 32 Q heads, 8 KV heads, head_dim 128, d_model 4096, vocab 128,256, RoPE base 500K</td></tr>
+        <tr><td>Llama-3-70B shape</td><td>80 layers, 64 Q heads, 8 KV heads, head_dim 128, d_model 8192</td></tr>
+        <tr><td>KV per token</td><td>2 × L × kv_heads × head_dim × bytes → 8B: 128 KiB; 70B: 320 KiB (bf16)</td></tr>
+        <tr><td>Weights memory</td><td>params × bytes: bf16 2, FP8/INT8 1, INT4 ~0.5–0.6 (with scales)</td></tr>
+        <tr><td>Full FT memory</td><td>~16–18 bytes/param with Adam mixed precision (+ activations)</td></tr>
+        <tr><td>LoRA</td><td>W₀ + (α/r)BA; B=0 init; r 8–64; α = r or 2r; LR ~1e-4–2e-4; target "all-linear"</td></tr>
+        <tr><td>QLoRA</td><td>NF4 + double quant + paged_adamw; bnb_4bit_compute_dtype=bfloat16</td></tr>
+        <tr><td>trl</td><td>SFTTrainer/SFTConfig, DPOTrainer (beta 0.1), GRPOTrainer; peft_config=LoraConfig</td></tr>
+        <tr><td>Tokenizers</td><td>BPE: GPT/tiktoken, Llama 3; SentencePiece: Llama 2, T5, Mistral; WordPiece: BERT</td></tr>
+        <tr><td>Context ext.</td><td>PI (linear) → NTK-aware (base) → YaRN (per-frequency + temperature)</td></tr>
+        <tr><td>MoE</td><td>Mixtral 8x7B ~47B/13B active; DeepSeek-V3 671B/37B active; memory = total</td></tr>
+        <tr><td>PagedAttention</td><td>KV blocks of 16 tokens, block table, &lt;4% waste vs 60–80%</td></tr>
+        <tr><td>vLLM flags</td><td>--gpu-memory-utilization 0.9, --max-model-len, --max-num-seqs, --max-num-batched-tokens, --enable-prefix-caching, --kv-cache-dtype fp8, --tensor-parallel-size, --quantization awq, --enable-lora</td></tr>
+        <tr><td>Phases</td><td>Prefill = compute-bound → TTFT; Decode = bandwidth-bound → ITL</td></tr>
+        <tr><td>Decode ceiling</td><td>tok/s (batch 1) ≈ HBM bandwidth ÷ model bytes; H100 SXM ~3.35 TB/s</td></tr>
+        <tr><td>Latency</td><td>E2E = TTFT + (N−1)·ITL; target TTFT &lt; ~1 s, ITL ~20–50 ms</td></tr>
+        <tr><td>Quant picks</td><td>H100/L40S: FP8 W8A8; memory-tight/low batch: AWQ/GPTQ INT4; A100: INT8 SmoothQuant or AWQ; Blackwell: FP4; QLoRA training: bnb NF4</td></tr>
+        <tr><td>Speculative decoding</td><td>Draft k, verify in 1 pass, rejection sampling = lossless; 1.5–3×; best at low batch</td></tr>
+        <tr><td>Decision rule</td><td>Prompt for behaviour → RAG for knowledge → fine-tune for form/cost; combine</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+</main>
+</div>
+<script src="assets/app.js"></script>
+</body>
+</html>
