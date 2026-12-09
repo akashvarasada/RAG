@@ -207,3 +207,20 @@ mark.hl { background: #ffe58a; color: #000; border-radius: 3px; }
   .qa .answer { display: block !important; }
   pre { white-space: pre-wrap; }
 }
+
+/* ---------- Glossary tooltips ---------- */
+abbr.gl {
+  text-decoration: underline dotted;
+  text-decoration-color: color-mix(in srgb, var(--muted) 70%, transparent);
+  text-underline-offset: 3px;
+  cursor: help;
+}
+abbr.gl:hover { text-decoration-color: var(--accent); color: var(--accent); }
+#qr-tip {
+  display: none; position: fixed; z-index: 1000; max-width: 340px; pointer-events: none;
+  background: var(--text); color: var(--bg); padding: 8px 11px; border-radius: 8px;
+  font-size: 13px; line-height: 1.45; box-shadow: 0 6px 20px rgba(0,0,0,.25);
+}
+#qr-tip .def { display: block; margin-top: 3px; opacity: .85; }
+.qr-glossary td:first-child { white-space: nowrap; }
+@media print { #qr-tip { display: none !important; } abbr.gl { text-decoration: none; } }

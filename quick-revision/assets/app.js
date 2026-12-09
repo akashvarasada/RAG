@@ -48,10 +48,84 @@
     code.innerHTML = out;
   }
 
+  // ---- glossary: hover tooltips + end-of-page list ----
+  function applyGlossary(main, withSection) {
+    const G = window.QR_GLOSSARY;
+    if (!G) return;
+    const keys = Object.keys(G).sort(function (a, b) { return b.length - a.length; });
+    const alt = keys.map(function (k) { return k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }).join("|");
+    const re = new RegExp("(?<![\\w.])(" + alt + ")(s?)(?!\\w)", "g");
+    const SKIP = "pre, code, script, style, abbr, .qr-glossary";
+    const used = new Set();
+    const walker = document.createTreeWalker(main, NodeFilter.SHOW_TEXT, {
+      acceptNode: function (n) {
+        if (!n.nodeValue.trim() || n.parentElement.closest(SKIP)) return NodeFilter.FILTER_REJECT;
+        re.lastIndex = 0;
+        return re.test(n.nodeValue) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+      },
+    });
+    const nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    nodes.forEach(function (node) {
+      const text = node.nodeValue, frag = document.createDocumentFragment();
+      let last = 0, m;
+      re.lastIndex = 0;
+      while ((m = re.exec(text))) {
+        frag.appendChild(document.createTextNode(text.slice(last, m.index)));
+        const ab = document.createElement("abbr");
+        ab.className = "gl";
+        ab.dataset.term = m[1];
+        ab.textContent = m[0];
+        frag.appendChild(ab);
+        used.add(m[1]);
+        last = m.index + m[0].length;
+      }
+      frag.appendChild(document.createTextNode(text.slice(last)));
+      node.parentNode.replaceChild(frag, node);
+    });
+
+    // single floating tooltip (works inside scrolling tables too)
+    const tip = document.createElement("div");
+    tip.id = "qr-tip";
+    tip.setAttribute("role", "tooltip");
+    document.body.appendChild(tip);
+    function show(ab) {
+      const e = G[ab.dataset.term];
+      tip.innerHTML = "<b>" + esc(ab.dataset.term) + "</b> — " + esc(e[0]) + (e[1] ? '<span class="def">' + esc(e[1]) + "</span>" : "");
+      tip.style.display = "block";
+      const r = ab.getBoundingClientRect(), w = tip.offsetWidth, h = tip.offsetHeight;
+      let left = Math.min(Math.max(8, r.left + r.width / 2 - w / 2), window.innerWidth - w - 8);
+      let top = r.top - h - 8;
+      if (top < 8) top = r.bottom + 8;
+      tip.style.left = left + "px";
+      tip.style.top = top + "px";
+    }
+    function hide() { tip.style.display = "none"; }
+    main.addEventListener("mouseover", function (e) { const ab = e.target.closest("abbr.gl"); if (ab) show(ab); });
+    main.addEventListener("mouseout", function (e) { if (e.target.closest("abbr.gl")) hide(); });
+    main.addEventListener("click", function (e) { const ab = e.target.closest("abbr.gl"); if (ab) show(ab); else hide(); });
+    window.addEventListener("scroll", hide, { passive: true });
+
+    if (!withSection || !used.size) return;
+    const terms = Array.from(used).sort(function (a, b) { return a.localeCompare(b, "en", { sensitivity: "base" }); });
+    const sec = document.createElement("section");
+    sec.className = "qr-glossary";
+    let html = "<h2>Glossary: full forms &amp; definitions</h2>" +
+      "<p>Every abbreviation used on this page (" + terms.length + " terms). Hover any dotted-underlined term in the text to see its full form.</p>" +
+      '<div class="table-wrap"><table><thead><tr><th>Term</th><th>Full form</th><th>Definition</th></tr></thead><tbody>';
+    terms.forEach(function (t) {
+      html += "<tr><td><b>" + esc(t) + "</b></td><td>" + esc(G[t][0]) + "</td><td>" + esc(G[t][1] || "") + "</td></tr>";
+    });
+    sec.innerHTML = html + "</tbody></table></div>";
+    main.appendChild(sec);
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
     const main = document.querySelector("main");
     const sidebar = document.querySelector(".sidebar");
     const here = location.pathname.split("/").pop() || "index.html";
+
+    applyGlossary(main, !!sidebar);
 
     // ids for headings
     main.querySelectorAll("h2, h3").forEach(function (h) {

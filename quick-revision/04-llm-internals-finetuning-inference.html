@@ -144,6 +144,7 @@ out = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)<
       <thead><tr><th>Family</th><th>Vendor</th><th>Access / licence (verify per version)</th><th>Notes</th></tr></thead>
       <tbody>
         <tr><td>GPT (GPT-4o, GPT-4.1, GPT-5, o-series)</td><td>OpenAI</td><td>Closed, API only (also Azure OpenAI). gpt-oss-20b/120b (2025) are open-weight, Apache 2.0</td><td>Strong tool use / reasoning; data residency via Azure</td></tr>
+        <tr><td>Gemini (2.5 Flash / Pro and later)</td><td>Google</td><td>Closed, API only: Gemini API or <b>Vertex AI</b> (GCP). Gemma is the open-weight sibling</td><td>Very long context (1M+ tokens), native multimodal; data residency and private networking via Vertex AI regional endpoints</td></tr>
         <tr><td>Llama (3.1, 3.2, 3.3, 4)</td><td>Meta</td><td>Open weights under Llama Community License: not OSI open source; extra terms above ~700M MAU, acceptable-use policy, attribution</td><td>Huge ecosystem; 8B/70B/405B dense; Llama 4 is MoE</td></tr>
         <tr><td>Mistral / Mixtral</td><td>Mistral AI</td><td>Many models Apache 2.0 (Mistral 7B, Mixtral, Small); some under research/commercial licences; premier models API-only</td><td>Efficient, EU vendor, sliding window, MoE pioneer</td></tr>
         <tr><td>Qwen (2.5, 3)</td><td>Alibaba</td><td>Most sizes Apache 2.0; a few historically under Qwen licence</td><td>Strong multilingual/code/math; dense + MoE; wide size range (0.5B–235B)</td></tr>
@@ -501,7 +502,7 @@ print(outs[0].outputs[0].text)</code></pre>
       <div class="answer"><p>Don't deploy 200 merged models. Train per-tenant LoRA adapters (same base, same target modules/rank budget), store them in an artifact registry with versioning and eval gates, and serve with multi-LoRA (vLLM <code>--enable-lora</code>, max_loras / max_lora_rank, adapters loaded from disk/S3 on demand with LRU). Requests carry the adapter name; the gateway handles auth, rate limits and routing with adapter affinity to keep hot adapters resident. Base can be FP8; adapters stay bf16. Monitor per-tenant latency/quality, and fall back to the base model if an adapter fails to load. Cost: one GPU pool, near-base throughput with small adapter overhead.</p></div>
     </details>
     <details class="qa"><summary>Open-weight vs closed API for a regulated bank — how do you decide? <span class="tag senior">Architect</span></summary>
-      <div class="answer"><p>Criteria: data residency and contractual guarantees (no training, retention, region), quality needed on the task (eval both), volume and cost curve (APIs win at low/spiky volume; self-hosting wins at steady high utilisation), latency control, fine-tuning depth, licence terms, and team ops maturity (GPUs, serving, patching, red-teaming). Often the answer is hybrid behind a model gateway: a self-hosted open model (Llama/Qwen/Mistral, licence reviewed) for PII-heavy, high-volume extraction; a private-endpoint frontier model (e.g. Azure OpenAI, Bedrock) for complex reasoning — with the same evals, guardrails and logging across both.</p></div>
+      <div class="answer"><p>Criteria: data residency and contractual guarantees (no training, retention, region), quality needed on the task (eval both), volume and cost curve (APIs win at low/spiky volume; self-hosting wins at steady high utilisation), latency control, fine-tuning depth, licence terms, and team ops maturity (GPUs, serving, patching, red-teaming). Often the answer is hybrid behind a model gateway: a self-hosted open model (Llama/Qwen/Mistral, licence reviewed) for PII-heavy, high-volume extraction; a private-endpoint frontier model (e.g. Azure OpenAI, Gemini on GCP Vertex AI, Bedrock) for complex reasoning — with the same evals, guardrails and logging across both.</p></div>
     </details>
     <details class="qa"><summary>Does MoE make inference cheaper? <span class="tag">Deep-dive</span></summary>
       <div class="answer"><p>Per-token compute yes — only active params (e.g. ~13B of Mixtral's ~47B) do FLOPs, so it approaches the quality of a much larger dense model at a smaller model's compute. Memory no — all experts must be loaded, so VRAM is set by total params. At low batch, decode may touch many experts' weights, reducing the bandwidth advantage; at high batch with expert parallelism it shines. Also adds routing load-imbalance and all-to-all communication overhead across GPUs. Good for large-scale serving; less attractive for single-GPU or edge.</p></div>
@@ -538,6 +539,7 @@ print(outs[0].outputs[0].text)</code></pre>
   </section>
 </main>
 </div>
+<script src="assets/glossary.js"></script>
 <script src="assets/app.js"></script>
 </body>
 </html>

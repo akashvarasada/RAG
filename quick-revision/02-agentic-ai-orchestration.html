@@ -288,7 +288,8 @@ async def main():
 
 asyncio.run(main())</code></pre>
     <div class="callout warn"><span class="label">Gotcha</span><p>AutoGen code found online is often 0.2 style (<code>initiate_chat</code>, <code>GroupChatManager</code>) and will not run on 0.4+. Say which version you mean. For new Microsoft-stack projects in 2026, the safe answer is "evaluate Microsoft Agent Framework first."</p></div>
-    <div class="callout say"><span class="label">Say this in the interview</span><p>"AutoGen 0.4 moved to an actor model: agents are isolated, communicate only through async typed messages, and can be distributed across processes or languages. Microsoft has since consolidated AutoGen and Semantic Kernel into Microsoft Agent Framework, so on Azure I would start there and keep AutoGen for existing research-style group-chat systems."</p></div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"AutoGen 0.4 moved to an actor model: agents are isolated, communicate only through async typed messages, and can be distributed across processes or languages. Microsoft has since consolidated AutoGen and Semantic Kernel into Microsoft Agent Framework, so on Azure I would start there and keep AutoGen for existing research-style group-chat systems. The GCP equivalent is Google's Agent Development Kit (ADK) deployed on Vertex AI Agent Engine."</p></div>
+    <div class="callout tip"><span class="label">Tip</span><p><b>Cloud-native agent stacks.</b> Azure: Microsoft Agent Framework (AutoGen + Semantic Kernel) with Azure AI Foundry Agent Service for hosting, threads and tools. GCP: <b>ADK</b> (open-source, code-first; LLM, sequential, parallel and loop agents; multi-agent hierarchies; works with Gemini and other models via LiteLLM) with <b>Vertex AI Agent Engine</b> for managed runtime, sessions and Memory Bank, and A2A support. AWS: Bedrock Agents / AgentCore. LangGraph and CrewAI run on all three. Product names change often, so name the capability first.</p></div>
   </section>
 
   <section>
@@ -360,7 +361,7 @@ workflow:
         <tr><td>Control and determinism</td><td>Highest</td><td>Medium (Flows: high)</td><td>Medium</td><td>High (Workflows)</td><td>Inherits from wrapped framework</td></tr>
         <tr><td>Persistence / HITL</td><td>First-class (checkpointers, <code>interrupt</code>)</td><td><code>human_input</code>, Flow <code>@persist</code></td><td>Termination / handoff to user; MAF checkpointing</td><td>Context serialisation, HITL events</td><td>Not its focus</td></tr>
         <tr><td>Time to prototype</td><td>Slower</td><td>Fastest</td><td>Fast for chat-style teams</td><td>Fast for RAG agents</td><td>Fast if it supports your stack</td></tr>
-        <tr><td>Best fit</td><td>Production agents with complex branching, approvals, long-running tasks</td><td>Content and research pipelines, business-process crews</td><td>Research, code-executing agents, Microsoft/.NET and Azure shops</td><td>Knowledge-heavy agents over many data sources</td><td>Multi-framework enterprises that need profiling and evaluation</td></tr>
+        <tr><td>Best fit</td><td>Production agents with complex branching, approvals, long-running tasks</td><td>Content and research pipelines, business-process crews</td><td>Research, code-executing agents, Microsoft/.NET and Azure shops (GCP analogue: ADK + Vertex AI Agent Engine)</td><td>Knowledge-heavy agents over many data sources</td><td>Multi-framework enterprises that need profiling and evaluation</td></tr>
         <tr><td>Main risk</td><td>Boilerplate, learning curve</td><td>Opaque prompting, hard to debug loops</td><td>Version churn (0.2 / 0.4 / MAF)</td><td>API churn across versions</td><td>Young, changes quickly</td></tr>
       </tbody>
     </table></div>
@@ -671,6 +672,7 @@ def summarize(state: State):
   </section>
 </main>
 </div>
+<script src="assets/glossary.js"></script>
 <script src="assets/app.js"></script>
 </body>
 </html>
