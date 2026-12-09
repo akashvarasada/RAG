@@ -1,0 +1,861 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>11. Evaluating RAG &amp; Agents — Quick Revision</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-title="11. Evaluating RAG &amp; Agents">
+<div class="layout">
+<aside class="sidebar"></aside>
+<main>
+  <h1>Evaluating RAG &amp; Agents</h1>
+  <p class="subtitle">One page from zero to confident: the confusion matrix and every metric built on it, rank-aware retrieval metrics, RAGAS in depth, which metric to watch for which app, the end-to-end eval process, agent evaluation, and a root-cause → fix playbook for every metric.</p>
+
+  <div class="tldr">
+    <h3>TL;DR — 60-second recap</h3>
+    <ul>
+      <li><b>Analogy for the whole page:</b> the <b>retriever is a librarian</b> who fetches books, the <b>generator is a student</b> who writes an essay from those books. Evaluate each separately, then the essay against the answer key, then time and cost.</li>
+      <li><b>Confusion matrix</b> (worked example: 100 chunk judgements): <code>TP</code>=15, <code>FN</code>=5, <code>FP</code>=10, <code>TN</code>=70 → accuracy 0.85, precision 0.60, recall 0.75, specificity 0.875, F1 0.667.</li>
+      <li><b>Precision</b> = "of what I kept, how much is good?" (boots in the fishing net). <b>Recall</b> = "of all the good stuff, how much did I catch?" (fish left in the lake). Raise the threshold → precision ↑ recall ↓.</li>
+      <li><b>Accuracy lies on imbalanced data</b>: a model that calls every chunk irrelevant scores 0.80 accuracy and 0 recall. Use F1, Fβ, or the precision–recall curve.</li>
+      <li><b>Ranking metrics</b>: Hit@k (any good one in top k?), MRR (how high is the first good one?), MAP and nDCG (are all good ones near the top?). Same P@5 can hide very different rankings.</li>
+      <li><b>RAGAS core four</b>: Context Precision (ranking noise), Context Recall (missing evidence; needs a reference), Faithfulness (claims supported by context), Response Relevancy (answer addresses the question). Add Factual Correctness, Noise Sensitivity, Entity Recall as needed.</li>
+      <li><b>Faithful ≠ correct</b>: an answer copied faithfully from the wrong chunk scores faithfulness 1.0 and correctness low. Always pair a grounding metric with a correctness metric.</li>
+      <li><b>Pick metrics by the cost of errors</b>: wrong answer worse than no answer (legal, medical, finance) → precision / faithfulness first, abstain when unsure. Missing info worse (research, discovery) → recall first.</li>
+      <li><b>Process</b>: golden dataset (real + edge + unanswerable) → offline component + end-to-end eval → thresholds → CI gate → online sampled judges + 👍👎 → error analysis → fix → re-run.</li>
+      <li><b>Agents</b>: judge the outcome (task success) <i>and</i> the path (tool choice, arguments, steps, policy, escalation). Accept multiple valid trajectories; measure reliability over repeated runs (pass^k).</li>
+      <li><b>Debug order</b>: context recall → context precision → faithfulness → answer relevancy → data / labels. Fix the first broken hop; everything downstream depends on it.</li>
+      <li><b>Trust the judge only after calibration</b> against 100–200 human labels (agreement, Cohen's κ). Same judge + same dataset version, or the numbers are not comparable.</li>
+    </ul>
+  </div>
+
+  <section>
+    <h2>1. The big picture — what "evaluating RAG" means</h2>
+    <p>A RAG answer passes through two hands. The <b>librarian</b> (retriever) reads your question and brings back a few books (chunks). The <b>student</b> (generator LLM) writes an essay using only those books. A bad essay can be the librarian's fault (wrong or missing books), the student's fault (ignored the books, made things up, went off-topic) or the answer key's fault (stale docs, wrong reference). Evaluation puts a checkpoint on <b>each hop</b> so you know whom to blame.</p>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 1080 340" role="img" aria-label="RAG pipeline with evaluation points: retrieval metrics on the retrieved contexts, faithfulness on the generator, answer relevancy on the answer, answer correctness against the reference answer, context recall from reference to contexts, and system metrics around the whole path">
+        <defs><marker id="arrow-p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+
+        <g class="node c-store"><rect x="230" y="30" width="370" height="62" rx="8"/><text class="t" x="415" y="56" text-anchor="middle">🔍 Retrieval metrics — judge the librarian</text><text class="ts" x="415" y="76" text-anchor="middle">Context Precision · Context Recall · Hit@k · MRR · nDCG</text></g>
+        <g class="node c-ai"><rect x="615" y="30" width="215" height="62" rx="8"/><text class="t" x="722" y="56" text-anchor="middle">🧠 Faithfulness</text><text class="ts" x="722" y="76" text-anchor="middle">answer ⟷ retrieved contexts</text></g>
+        <g class="node c-ai"><rect x="845" y="30" width="220" height="62" rx="8"/><text class="t" x="955" y="56" text-anchor="middle">🎯 Answer relevancy</text><text class="ts" x="955" y="76" text-anchor="middle">answer ⟷ question</text></g>
+
+        <path class="edge dash" d="M520 92 L520 150" marker-end="url(#arrow-p)"/>
+        <path class="edge dash" d="M730 92 L730 150" marker-end="url(#arrow-p)"/>
+        <path class="edge dash" d="M955 92 L955 150" marker-end="url(#arrow-p)"/>
+
+        <rect class="zone" x="10" y="124" width="1060" height="100" rx="10"/>
+
+        <g class="node c-user"><rect x="20" y="150" width="160" height="60" rx="8"/><text class="t" x="100" y="176" text-anchor="middle">❓ User question</text><text class="ts" x="100" y="195" text-anchor="middle">user_input</text></g>
+        <g class="node c-store"><rect x="230" y="150" width="160" height="60" rx="8"/><text class="t" x="310" y="176" text-anchor="middle">Retriever</text><text class="ts" x="310" y="195" text-anchor="middle">the librarian 📚</text></g>
+        <g class="node c-store"><rect x="440" y="150" width="160" height="60" rx="8"/><text class="t" x="520" y="176" text-anchor="middle">Retrieved contexts</text><text class="ts" x="520" y="195" text-anchor="middle">retrieved_contexts (top-k)</text></g>
+        <g class="node c-ai"><rect x="650" y="150" width="160" height="60" rx="8"/><text class="t" x="730" y="176" text-anchor="middle">Generator (LLM)</text><text class="ts" x="730" y="195" text-anchor="middle">the student ✍️</text></g>
+        <g class="node c-serve"><rect x="860" y="150" width="190" height="60" rx="8"/><text class="t" x="955" y="176" text-anchor="middle">💬 Answer</text><text class="ts" x="955" y="195" text-anchor="middle">response</text></g>
+
+        <path class="edge" d="M180 180 L230 180" marker-end="url(#arrow-p)"/>
+        <path class="edge" d="M390 180 L440 180" marker-end="url(#arrow-p)"/>
+        <path class="edge" d="M600 180 L650 180" marker-end="url(#arrow-p)"/>
+        <path class="edge" d="M810 180 L860 180" marker-end="url(#arrow-p)"/>
+
+        <text class="zt" x="20" y="246">⏱️ System: latency p50/p95 · cost/query · errors</text>
+
+        <g class="node c-user"><rect x="20" y="268" width="300" height="56" rx="8"/><text class="t" x="170" y="292" text-anchor="middle">👍👎 Online signals</text><text class="ts" x="170" y="311" text-anchor="middle">feedback, re-asks, escalations, clicks</text></g>
+        <g class="node c-obs"><rect x="860" y="268" width="190" height="56" rx="8"/><text class="t" x="955" y="292" text-anchor="middle">📘 Reference answer</text><text class="ts" x="955" y="311" text-anchor="middle">ground truth (SME-written)</text></g>
+
+        <path class="edge dash" d="M955 268 L955 210" marker-end="url(#arrow-p)"/><text class="el" x="947" y="252" text-anchor="end">answer correctness</text>
+        <path class="edge dash" d="M860 296 L520 296 L520 210" marker-end="url(#arrow-p)"/><text class="el" x="690" y="288" text-anchor="middle">context recall: is every reference claim in the contexts?</text>
+      </svg>
+      <figcaption>Figure 1. Every hop gets its own check. Top boxes are reference-free (no answer key needed); the dashed lines from the reference answer need ground truth. System metrics apply to the whole request.</figcaption>
+    </figure>
+
+    <div class="table-wrap"><table>
+      <thead><tr><th>Metric family</th><th>Question it answers</th><th>Analogy</th><th>Examples</th><th>Needs ground truth?</th></tr></thead>
+      <tbody>
+        <tr><td><b>🔍 Retrieval</b></td><td>Did we fetch the right evidence and rank it high?</td><td>Did the librarian bring the right books, best ones on top?</td><td>Context Precision / Recall, Precision@k, Recall@k, Hit Rate, MRR, MAP, nDCG</td><td>Recall-type: yes (reference answer or labelled relevant chunks). Precision-type: reference or a judge.</td></tr>
+        <tr><td><b>🧠 Generation</b></td><td>Did the model use the evidence honestly and answer the question?</td><td>Did the student cite the books and answer the actual essay prompt?</td><td>Faithfulness / groundedness, Response Relevancy, Noise Sensitivity</td><td>Mostly no (reference-free)</td></tr>
+        <tr><td><b>🎯 End-to-end</b></td><td>Is the final answer right?</td><td>Grade the essay against the answer key</td><td>Factual / Answer Correctness, Semantic Similarity, exact match, task success, human rating</td><td>Yes</td></tr>
+        <tr><td><b>⏱️ System</b></td><td>Is it fast, cheap and reliable enough?</td><td>Did the essay arrive on time and within budget?</td><td>Latency p50/p95, TTFT, tokens and cost per query, error / timeout rate, cache hit rate</td><td>No</td></tr>
+        <tr><td><b>👍 User / business</b></td><td>Does it help real users?</td><td>Did the teacher and parents like the essay?</td><td>👍👎 rate, deflection / resolution rate, re-ask rate, escalation rate</td><td>No (implicit labels)</td></tr>
+      </tbody>
+    </table></div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"I evaluate RAG per hop: retrieval metrics tell me whether the librarian brought the right books, faithfulness and relevancy tell me whether the student used them and answered the question, correctness against a reference tells me whether the final essay is right, and latency and cost tell me whether it's shippable. When a score drops, the hop that dropped tells me which component to fix."</p></div>
+  </section>
+
+  <section>
+    <h2>2. Confusion matrix from scratch</h2>
+    <p>Almost every metric on this page is a ratio of four counts. Take one yes/no question and ask it many times. In RAG the most useful question is <b>"is this chunk relevant to this query?"</b>. Your reranker (or an LLM judge) <i>predicts</i> yes/no; a human label gives the <i>actual</i> answer.</p>
+    <p><b>Running example:</b> 100 retrieved chunks across a batch of queries. Humans say 20 are truly relevant and 80 are not. The reranker keeps 25 (predicts "relevant") and drops 75.</p>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 1000 350" role="img" aria-label="Confusion matrix 2 by 2: actual relevant 20, actual not relevant 80; true positives 15, false negatives 5, false positives 10, true negatives 70, with precision, recall, specificity and accuracy derived">
+        <text class="zt" x="480" y="28" text-anchor="middle">Predicted (reranker / judge says…)</text>
+        <text class="el" x="360" y="60" text-anchor="middle">✅ predicted relevant (kept)</text>
+        <text class="el" x="600" y="60" text-anchor="middle">❌ predicted not relevant (dropped)</text>
+        <text class="zt" x="40" y="185" text-anchor="middle" transform="rotate(-90 40 185)">Actual (human label)</text>
+        <text class="el" x="238" y="126" text-anchor="end">actually relevant (20)</text>
+        <text class="el" x="238" y="236" text-anchor="end">actually not relevant (80)</text>
+
+        <g class="node c-store"><rect x="250" y="75" width="220" height="95" rx="8"/><text class="t" x="360" y="108" text-anchor="middle">TP = 15</text><text class="ts" x="360" y="130" text-anchor="middle">relevant and kept ✅</text><text class="ts" x="360" y="150" text-anchor="middle">fish you caught</text></g>
+        <g class="node c-sec"><rect x="490" y="75" width="220" height="95" rx="8"/><text class="t" x="600" y="108" text-anchor="middle">FN = 5</text><text class="ts" x="600" y="130" text-anchor="middle">relevant but dropped ❌</text><text class="ts" x="600" y="150" text-anchor="middle">missed fish · Type II error</text></g>
+        <g class="node c-ingest"><rect x="250" y="185" width="220" height="95" rx="8"/><text class="t" x="360" y="218" text-anchor="middle">FP = 10</text><text class="ts" x="360" y="240" text-anchor="middle">irrelevant but kept ⚠️</text><text class="ts" x="360" y="260" text-anchor="middle">boots in the net · Type I error</text></g>
+        <g class="node c-serve"><rect x="490" y="185" width="220" height="95" rx="8"/><text class="t" x="600" y="218" text-anchor="middle">TN = 70</text><text class="ts" x="600" y="240" text-anchor="middle">irrelevant and dropped ✅</text><text class="ts" x="600" y="260" text-anchor="middle">correctly ignored</text></g>
+
+        <text class="el" x="730" y="112">row total = 20</text>
+        <text class="el num" x="730" y="132">Recall = 15/20 = 0.75</text>
+        <text class="el" x="730" y="150">FNR (miss rate) = 5/20 = 0.25</text>
+        <text class="el" x="730" y="222">row total = 80</text>
+        <text class="el num" x="730" y="242">Specificity = 70/80 = 0.875</text>
+        <text class="el" x="730" y="260">FPR = 10/80 = 0.125</text>
+
+        <text class="el" x="360" y="302" text-anchor="middle">column total = 25</text>
+        <text class="el num" x="360" y="322" text-anchor="middle">Precision = 15/25 = 0.60</text>
+        <text class="el" x="600" y="302" text-anchor="middle">column total = 75</text>
+        <text class="el num" x="600" y="322" text-anchor="middle">NPV = 70/75 = 0.93</text>
+        <text class="el num" x="730" y="302">Accuracy = (15+70)/100 = 0.85</text>
+        <text class="el" x="730" y="322">F1 = 0.667 · F2 = 0.714 · F0.5 = 0.625</text>
+      </svg>
+      <figcaption>Figure 2. Rows are the truth, columns are the prediction. <b>Precision reads down the "kept" column</b>; <b>recall reads across the "actually relevant" row</b>. Green = correct, red/orange = errors.</figcaption>
+    </figure>
+
+    <div class="stack"><span class="c-store" style="--w:15%">15 true +</span><span class="c-sec" style="--w:5%">5</span><span class="c-ingest" style="--w:10%">10 false +</span><span class="c-serve" style="--w:70%">70 true − (correctly dropped)</span></div>
+    <p class="subtitle">The same 100 judgements as one bar: 15 caught ✅ · 5 missed ❌ · 10 wrongly kept ⚠️ · 70 correctly dropped. Notice how little of the bar is the "positive" class: that imbalance is why accuracy misleads.</p>
+
+    <h3>Airport-security analogy for the two error types</h3>
+    <dl class="kv">
+      <dt>False positive (<code>FP</code>, Type I)</dt><dd>The alarm beeps for an innocent passenger. Annoying and costs time. In RAG: an irrelevant chunk gets into the prompt and may distract the model.</dd>
+      <dt>False negative (<code>FN</code>, Type II)</dt><dd>A real threat walks through. Dangerous. In RAG: the chunk that held the answer was dropped, so the model can't answer (or guesses).</dd>
+      <dt>Which is worse?</dt><dd>Depends on the app. Security prefers false alarms over misses (recall-first). A spam filter that deletes your job offer is worse than letting some spam through (precision-first). Section 5 maps this to RAG apps.</dd>
+    </dl>
+
+    <h3>Every metric as a card (same example numbers)</h3>
+    <div class="grid">
+      <div class="card"><h4>Accuracy</h4>
+        <p><code>(TP + TN) / total</code> = (15 + 70) / 100 = <b>0.85</b></p>
+        <p>🧠 "What fraction of all calls were right?"</p>
+        <p>⚠️ <b>Why it lies:</b> a lazy model that drops every chunk gets <code>TN</code>=80, <code>FN</code>=20 → accuracy <b>0.80</b> with recall <b>0</b>. When negatives dominate (they always do in retrieval), accuracy rewards doing nothing.</p>
+        <p>🎯 Use when classes are balanced and both errors cost the same. Rarely in RAG.</p></div>
+      <div class="card"><h4>Precision (PPV)</h4>
+        <p><code>TP / (TP + FP)</code> = 15 / 25 = <b>0.60</b></p>
+        <p>🎣 Fishing net: of everything in the net, how much is fish and not boots?</p>
+        <p>🎯 Use when acting on a wrong positive is costly: what goes into a short prompt, what an auto-reply asserts, what a legal bot cites.</p></div>
+      <div class="card"><h4>Recall (Sensitivity, TPR)</h4>
+        <p><code>TP / (TP + FN)</code> = 15 / 20 = <b>0.75</b></p>
+        <p>🎣 Of all the fish in the lake, how many did you catch? 5 swam away.</p>
+        <p>🎯 Use when missing something is costly: retrieval for medical, compliance or due diligence; first-stage retrieval before a reranker.</p></div>
+      <div class="card"><h4>Specificity (TNR)</h4>
+        <p><code>TN / (TN + FP)</code> = 70 / 80 = <b>0.875</b></p>
+        <p>✈️ Of all innocent passengers, how many walked through without an alarm?</p>
+        <p>🎯 Use when false alarms annoy users: guardrail / safety classifiers that block legitimate questions.</p></div>
+      <div class="card"><h4>FPR (fall-out) and FNR (miss rate)</h4>
+        <p><code>FPR = FP / (FP + TN)</code> = 10 / 80 = <b>0.125</b> = 1 − specificity</p>
+        <p><code>FNR = FN / (FN + TP)</code> = 5 / 20 = <b>0.25</b> = 1 − recall</p>
+        <p>🎯 FPR is the x-axis of the ROC curve. Quote FNR to stakeholders: "we miss 1 in 4 relevant chunks" is clearer than "recall 0.75".</p></div>
+      <div class="card"><h4>F1 score</h4>
+        <p><code>2 · P · R / (P + R)</code> = 2 · 0.60 · 0.75 / 1.35 = 0.90 / 1.35 = <b>0.667</b></p>
+        <p>⚖️ Harmonic mean: it is pulled toward the <i>weaker</i> of the two. Like a chain, only as strong as the weakest link.</p>
+        <p>❓ <b>Why not the arithmetic mean?</b> Keep only 1 chunk, correctly: P = 1.0, R = 1/20 = 0.05. Arithmetic mean = 0.525 (looks OK). F1 = 2 · 1 · 0.05 / 1.05 = <b>0.095</b> (correctly terrible).</p>
+        <p>🎯 Use when you want one number and both errors matter.</p></div>
+      <div class="card"><h4>F-beta (Fβ)</h4>
+        <p><code>(1 + β²) · P · R / (β² · P + R)</code> — β &gt; 1 weights recall, β &lt; 1 weights precision.</p>
+        <p><b>F2</b> = 5 · 0.45 / (4 · 0.60 + 0.75) = 2.25 / 3.15 = <b>0.714</b> (recall-heavy, higher because our recall is the stronger side)</p>
+        <p><b>F0.5</b> = 1.25 · 0.45 / (0.25 · 0.60 + 0.75) = 0.5625 / 0.90 = <b>0.625</b> (precision-heavy)</p>
+        <p>🎯 F2 for "don't miss" apps (clinical evidence retrieval); F0.5 for "don't be wrong" apps (auto-answers).</p></div>
+      <div class="card"><h4>Bonus: MCC</h4>
+        <p><code>(TP·TN − FP·FN) / √((TP+FP)(TP+FN)(TN+FP)(TN+FN))</code></p>
+        <p>= (1050 − 50) / √(25 · 20 · 80 · 75) = 1000 / 1732 = <b>0.577</b></p>
+        <p>🎯 Uses all four cells, range −1 to +1, robust to imbalance. A good single number for judge-vs-human agreement on yes/no labels.</p></div>
+    </div>
+
+    <h3>The precision–recall trade-off (threshold slider)</h3>
+    <p>A reranker outputs a score; you pick a threshold <code>t</code>. Same 100 chunks, five thresholds (20 truly relevant):</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Threshold t</th><th>Kept</th><th>Relevant kept</th><th>Precision</th><th>Recall</th><th>F1</th></tr></thead>
+      <tbody>
+        <tr><td>0.9 (strict)</td><td>10</td><td>9</td><td>9/10 = 0.90</td><td>9/20 = 0.45</td><td>0.600</td></tr>
+        <tr><td>0.7</td><td>15</td><td>12</td><td>12/15 = 0.80</td><td>12/20 = 0.60</td><td><b>0.686</b> ⭐</td></tr>
+        <tr><td>0.5 (our matrix)</td><td>25</td><td>15</td><td>15/25 = 0.60</td><td>15/20 = 0.75</td><td>0.667</td></tr>
+        <tr><td>0.3</td><td>40</td><td>18</td><td>18/40 = 0.45</td><td>18/20 = 0.90</td><td>0.600</td></tr>
+        <tr><td>0.1 (loose)</td><td>80</td><td>20</td><td>20/80 = 0.25</td><td>20/20 = 1.00</td><td>0.400</td></tr>
+      </tbody>
+    </table></div>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 1000 360" role="img" aria-label="Precision-recall curve for five thresholds: as the threshold falls from 0.9 to 0.1, recall rises from 0.45 to 1.0 and precision falls from 0.90 to 0.25; best F1 at threshold 0.7">
+        <path class="edge" d="M80 40 L80 300 L490 300"/>
+        <text class="el" x="80" y="318" text-anchor="middle">0</text>
+        <text class="el" x="280" y="318" text-anchor="middle">0.5</text>
+        <text class="el" x="480" y="318" text-anchor="middle">1.0</text>
+        <text class="el" x="70" y="44" text-anchor="end">1.0</text>
+        <text class="el" x="70" y="174" text-anchor="end">0.5</text>
+        <text class="el" x="70" y="304" text-anchor="end">0</text>
+        <text class="el" x="280" y="342" text-anchor="middle">Recall → (relevant chunks caught)</text>
+        <text class="el" x="32" y="170" text-anchor="middle" transform="rotate(-90 32 170)">Precision → (kept chunks that are relevant)</text>
+
+        <path class="edge" d="M260 66 L320 92 L380 144 L440 183 L480 235"/>
+        <g class="node c-ai"><rect x="255" y="61" width="10" height="10" rx="2"/></g>
+        <g class="node c-store"><rect x="315" y="87" width="10" height="10" rx="2"/></g>
+        <g class="node c-ai"><rect x="375" y="139" width="10" height="10" rx="2"/></g>
+        <g class="node c-ai"><rect x="435" y="178" width="10" height="10" rx="2"/></g>
+        <g class="node c-ai"><rect x="475" y="230" width="10" height="10" rx="2"/></g>
+        <text class="el" x="272" y="60">t=0.9 · P .90 R .45 · F1 .60</text>
+        <text class="el num" x="332" y="88">t=0.7 · P .80 R .60 · F1 .69 ⭐</text>
+        <text class="el" x="392" y="140">t=0.5 · P .60 R .75 · F1 .67</text>
+        <text class="el" x="428" y="203" text-anchor="end">t=0.3 · P .45 R .90 · F1 .60</text>
+        <text class="el" x="468" y="256" text-anchor="end">t=0.1 · P .25 R 1.0 · F1 .40</text>
+
+        <g class="node c-sec"><rect x="600" y="40" width="380" height="84" rx="8"/><text class="t" x="790" y="64" text-anchor="middle">🎯 High threshold = small, strict net</text><text class="ts" x="790" y="84" text-anchor="middle">keep only very confident chunks</text><text class="ts" x="790" y="102" text-anchor="middle">precision ↑ · recall ↓ · few boots, more missed fish</text></g>
+        <g class="node c-store"><rect x="600" y="140" width="380" height="84" rx="8"/><text class="t" x="790" y="164" text-anchor="middle">🔍 Low threshold = wide net</text><text class="ts" x="790" y="184" text-anchor="middle">keep anything plausible</text><text class="ts" x="790" y="202" text-anchor="middle">recall ↑ · precision ↓ · all the fish plus boots</text></g>
+        <g class="node c-obs"><rect x="600" y="240" width="380" height="84" rx="8"/><text class="t" x="790" y="264" text-anchor="middle">⚖️ How to choose t</text><text class="ts" x="790" y="284" text-anchor="middle">max F1 (balanced) or Fβ (weighted), or</text><text class="ts" x="790" y="302" text-anchor="middle">fix recall ≥ target, then maximise precision</text></g>
+      </svg>
+      <figcaption>Figure 3. Sliding the threshold moves you along the curve; you can't improve both by moving the slider, only by a better model (which pushes the whole curve up and right). Best F1 here is at t = 0.7, not at the default 0.5.</figcaption>
+    </figure>
+
+    <h3>ROC-AUC vs <code>PR-AUC</code> (briefly)</h3>
+    <dl class="kv">
+      <dt>ROC curve</dt><dd>Recall (TPR) vs FPR across thresholds. AUC = probability a random relevant item scores higher than a random irrelevant one. 0.5 = coin flip, 1.0 = perfect.</dd>
+      <dt>Precision–recall curve</dt><dd>Precision vs recall across thresholds. Its area (average precision) starts from the positive rate (here 0.20) as the random baseline.</dd>
+      <dt>Which one?</dt><dd>With heavy imbalance (retrieval, fraud, rare conditions) ROC-AUC looks flattering because FPR has a huge denominator (all the negatives). Use the precision–recall curve / average precision when positives are rare; use ROC-AUC when classes are balanced or you care about ranking both classes.</dd>
+    </dl>
+    <div class="callout warn"><span class="label">Gotcha</span><p>"Precision" in retrieval usually means <b>Precision@k</b> (a fixed-size top-k list), not a thresholded classifier. Say which one you mean. Also, a metric without its threshold or k is meaningless: "recall 0.9" at k = 50 and at k = 5 are different systems.</p></div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"Precision is how clean my net is, recall is how much of the lake I caught. F1 is their harmonic mean, so it punishes whichever is weak; I switch to F2 or F0.5 when one error type costs more. I never report accuracy on retrieval relevance because negatives dominate and a do-nothing model scores 80%."</p></div>
+  </section>
+
+  <section>
+    <h2>3. From classification metrics to ranking metrics</h2>
+    <p>A retriever doesn't just say yes/no, it returns an <b>ordered list</b>. The LLM reads the top items most carefully (and "lost in the middle" is real), and users scan from the top. So the <i>position</i> of the good chunk matters, and that is what rank-aware metrics measure.</p>
+    <p><b>Example:</b> one query, 4 relevant chunks exist in the corpus. Two retrievers return 5 results each. ✅ = relevant, ❌ = not. Both found the same 3 relevant chunks (one was never retrieved).</p>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 1000 250" role="img" aria-label="Two ranked lists of five results. System A: irrelevant, relevant, irrelevant, relevant, relevant. System B: relevant, relevant, relevant, irrelevant, irrelevant. Same precision and recall at 5, different MRR, AP and nDCG">
+        <text class="zt" x="150" y="26">Rank 1 → 5</text>
+        <text class="zt" x="680" y="26">Scores (4 relevant exist)</text>
+
+        <text class="zt" x="20" y="72">System A</text>
+        <g class="node c-sec"><rect x="150" y="45" width="90" height="60" rx="8"/><text class="t" x="195" y="70" text-anchor="middle">#1 ❌</text><text class="ts" x="195" y="89" text-anchor="middle">irrelevant</text></g>
+        <g class="node c-store"><rect x="254" y="45" width="90" height="60" rx="8"/><text class="t" x="299" y="70" text-anchor="middle">#2 ✅</text><text class="ts" x="299" y="89" text-anchor="middle">relevant</text></g>
+        <g class="node c-sec"><rect x="358" y="45" width="90" height="60" rx="8"/><text class="t" x="403" y="70" text-anchor="middle">#3 ❌</text><text class="ts" x="403" y="89" text-anchor="middle">irrelevant</text></g>
+        <g class="node c-store"><rect x="462" y="45" width="90" height="60" rx="8"/><text class="t" x="507" y="70" text-anchor="middle">#4 ✅</text><text class="ts" x="507" y="89" text-anchor="middle">relevant</text></g>
+        <g class="node c-store"><rect x="566" y="45" width="90" height="60" rx="8"/><text class="t" x="611" y="70" text-anchor="middle">#5 ✅</text><text class="ts" x="611" y="89" text-anchor="middle">relevant</text></g>
+        <text class="el num" x="680" y="68">P@5 0.60 · R@5 0.75 · Hit@5 1</text>
+        <text class="el" x="680" y="88">RR 0.50 · AP 0.40 · nDCG@5 0.57</text>
+
+        <text class="zt" x="20" y="162">System B</text>
+        <g class="node c-store"><rect x="150" y="135" width="90" height="60" rx="8"/><text class="t" x="195" y="160" text-anchor="middle">#1 ✅</text><text class="ts" x="195" y="179" text-anchor="middle">relevant</text></g>
+        <g class="node c-store"><rect x="254" y="135" width="90" height="60" rx="8"/><text class="t" x="299" y="160" text-anchor="middle">#2 ✅</text><text class="ts" x="299" y="179" text-anchor="middle">relevant</text></g>
+        <g class="node c-store"><rect x="358" y="135" width="90" height="60" rx="8"/><text class="t" x="403" y="160" text-anchor="middle">#3 ✅</text><text class="ts" x="403" y="179" text-anchor="middle">relevant</text></g>
+        <g class="node c-sec"><rect x="462" y="135" width="90" height="60" rx="8"/><text class="t" x="507" y="160" text-anchor="middle">#4 ❌</text><text class="ts" x="507" y="179" text-anchor="middle">irrelevant</text></g>
+        <g class="node c-sec"><rect x="566" y="135" width="90" height="60" rx="8"/><text class="t" x="611" y="160" text-anchor="middle">#5 ❌</text><text class="ts" x="611" y="179" text-anchor="middle">irrelevant</text></g>
+        <text class="el num" x="680" y="158">P@5 0.60 · R@5 0.75 · Hit@5 1</text>
+        <text class="el" x="680" y="178">RR 1.00 · AP 0.75 · nDCG@5 0.83</text>
+
+        <text class="el" x="150" y="228">Same chunks, same P@5 and R@5. Only the rank-aware metrics (MRR, AP/MAP, nDCG) see that B puts the evidence first.</text>
+      </svg>
+      <figcaption>Figure 4. Rank-unaware metrics (P@k, R@k, Hit@k) tie; rank-aware metrics prefer System B.</figcaption>
+    </figure>
+
+    <div class="table-wrap"><table>
+      <thead><tr><th>Metric</th><th>Plain meaning</th><th>Formula</th><th>System A (worked)</th><th>System B</th><th>Use when</th></tr></thead>
+      <tbody>
+        <tr><td><b>Precision@k</b></td><td>Share of the top k that is relevant</td><td><code>relevant in top k / k</code></td><td>3/5 = 0.60 (P@3 = 1/3 = 0.33)</td><td>3/5 = 0.60 (P@3 = 1.00)</td><td>Prompt budget is small; noise hurts the LLM</td></tr>
+        <tr><td><b>Recall@k</b></td><td>Share of all relevant items found in the top k</td><td><code>relevant in top k / total relevant</code></td><td>3/4 = 0.75</td><td>3/4 = 0.75</td><td>First-stage retrieval feeding a reranker; "did we get the evidence at all?"</td></tr>
+        <tr><td><b>Hit Rate@k</b></td><td>Was at least one relevant item in the top k? (per query 0/1, averaged)</td><td><code>1 if any relevant in top k</code></td><td>1 (Hit@1 = 0)</td><td>1 (Hit@1 = 1)</td><td>Single-answer lookups (FAQ, product spec) where one good chunk is enough</td></tr>
+        <tr><td><b>MRR</b></td><td>How high is the <i>first</i> relevant item?</td><td><code>mean over queries of 1 / rank_first_relevant</code></td><td>RR = 1/2 = 0.50</td><td>RR = 1/1 = 1.00</td><td>Users or the LLM mostly use the top hit; "I'm feeling lucky" search</td></tr>
+        <tr><td><b>AP / MAP</b></td><td>Average of precision measured at each relevant position; MAP = mean of AP over queries</td><td><code>AP = (1/R) · Σ P@k · rel_k</code></td><td>(1/2 + 2/4 + 3/5) / 4 = 1.6 / 4 = 0.40</td><td>(1 + 1 + 1) / 4 = 0.75</td><td>Several relevant chunks needed (multi-hop, summaries) and all should be high</td></tr>
+        <tr><td><b>nDCG@k</b></td><td>Discounted gain: relevant items count less the lower they sit; normalised by the ideal order</td><td><code>DCG = Σ rel_i / log2(i + 1)</code>; <code>nDCG = DCG / IDCG</code></td><td>DCG = 1/log2 3 + 1/log2 5 + 1/log2 6 = 0.631 + 0.431 + 0.387 = 1.449; IDCG (4 relevant on top) = 1 + 0.631 + 0.5 + 0.431 = 2.562 → <b>0.57</b></td><td>DCG = 1 + 0.631 + 0.5 = 2.131 → 2.131 / 2.562 = <b>0.83</b></td><td>Graded relevance (0–3: perfect / partial / tangential), the most complete ranking score</td></tr>
+      </tbody>
+    </table></div>
+    <p><b>MRR across queries</b>: q1 first relevant at rank 2 (0.5), q2 at rank 1 (1.0), q3 nothing in top 5 (0) → MRR = (0.5 + 1.0 + 0) / 3 = <b>0.50</b>.</p>
+    <div class="callout tip"><span class="label">Tip</span><p>Conventions differ. Some libraries divide AP by the number of relevant items <i>retrieved</i> (System A: 1.6 / 3 = 0.53) instead of all relevant items (0.40); RAGAS Context Precision uses the retrieved convention. Graded nDCG often uses gain <code>2^rel − 1</code>. State the convention when you compare numbers.</p></div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"For retrieval I track Recall@k on the first stage, because the reranker can't fix what was never fetched, and MRR or nDCG@k after reranking, because the LLM and the user weight the top positions most. Precision@k and Recall@k ignore order; two systems can tie on them and still differ a lot on nDCG."</p></div>
+  </section>
+
+  <section>
+    <h2>4. RAGAS deep dive</h2>
+    <p><b>RAGAS</b> (Retrieval-Augmented Generation Assessment) is an open-source Python library for scoring RAG and agent pipelines. Most metrics use an <b>LLM as the judge</b>; a few use embeddings or plain string comparison. Topic 6 has a short summary; this section is the full version.</p>
+
+    <h3>How it works</h3>
+    <div class="flow">answer / reference text
+      │
+      ▼
+ ① claim decomposition (LLM)      "Refunds within 30 days." · "We pay return shipping." · …
+      │
+      ▼
+ ② per-claim verdict (LLM, NLI-style)   is this claim supported by / attributable to  X ?  → 1 / 0
+      │
+      ▼
+ ③ ratio                           supported claims / total claims  → score in [0, 1]
+
+ Embedding metrics:  embed(A), embed(B) → cosine similarity
+ Ranking metrics:    LLM labels each retrieved chunk ✅/❌ → rank-aware precision</div>
+    <p>Breaking text into small claims is the key trick: a judge is far more reliable at "is this one sentence supported?" than at "rate this paragraph 1–10".</p>
+
+    <h3>Inputs: which metric needs which field</h3>
+    <p>RAGAS ≥ 0.2 uses <code>SingleTurnSample</code> fields <code>user_input</code>, <code>retrieved_contexts</code>, <code>response</code>, <code>reference</code> (plus <code>reference_contexts</code> for the non-LLM variants).</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Metric (class)</th><th>user_input</th><th>retrieved_contexts</th><th>response</th><th>reference</th><th>Type</th></tr></thead>
+      <tbody>
+        <tr><td>Faithfulness (<code>Faithfulness</code>)</td><td>✅</td><td>✅</td><td>✅</td><td>—</td><td>reference-free</td></tr>
+        <tr><td>Response Relevancy (<code>ResponseRelevancy</code>)</td><td>✅</td><td>—</td><td>✅</td><td>—</td><td>reference-free (+ embeddings)</td></tr>
+        <tr><td>Context Precision (<code>LLMContextPrecisionWithReference</code>)</td><td>✅</td><td>✅</td><td>—</td><td>✅</td><td>reference-based</td></tr>
+        <tr><td>Context Precision w/o reference (<code>LLMContextPrecisionWithoutReference</code>, a.k.a. context utilisation)</td><td>✅</td><td>✅</td><td>✅</td><td>—</td><td>reference-free</td></tr>
+        <tr><td>Context Recall (<code>LLMContextRecall</code>)</td><td>✅</td><td>✅</td><td>—</td><td>✅</td><td>reference-based</td></tr>
+        <tr><td>Context Entity Recall (<code>ContextEntityRecall</code>)</td><td>—</td><td>✅</td><td>—</td><td>✅</td><td>reference-based</td></tr>
+        <tr><td>Noise Sensitivity (<code>NoiseSensitivity</code>)</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>reference-based</td></tr>
+        <tr><td>Factual Correctness (<code>FactualCorrectness</code>)</td><td>—</td><td>—</td><td>✅</td><td>✅</td><td>reference-based</td></tr>
+        <tr><td>Answer Correctness (<code>AnswerCorrectness</code>, older)</td><td>✅</td><td>—</td><td>✅</td><td>✅</td><td>reference-based (+ embeddings)</td></tr>
+        <tr><td>Semantic Similarity (<code>SemanticSimilarity</code>)</td><td>—</td><td>—</td><td>✅</td><td>✅</td><td>reference-based (embeddings only)</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>One running example for all metrics</h3>
+    <dl class="kv">
+      <dt>user_input</dt><dd>"What's the refund window for damaged items, and who pays return shipping?"</dd>
+      <dt>retrieved_contexts (ranked)</dt><dd>C1 ✅ "Damaged items can be refunded within 30 days of delivery. Include a photo of the damage."<br>C2 ❌ "Gift cards are non-refundable. Orders paid by gift card are refunded as store credit."<br>C3 ✅ "We cover return shipping for damaged or wrong items."</dd>
+      <dt>response</dt><dd>"Damaged items can be refunded within 30 days of delivery, and we pay return shipping. Refunds are issued as store credit."</dd>
+      <dt>reference</dt><dd>"Damaged items are refundable within 30 days of delivery (R1). The company pays return shipping (R2). Refunds go to the original payment method (R3). A photo of the damage is required (R4)."</dd>
+    </dl>
+
+    <h3>The metrics, one by one</h3>
+    <div class="grid">
+      <div class="card"><h4>🧠 Faithfulness (0–1, higher better)</h4>
+        <p><b>Plain:</b> is every claim in the answer backed by the retrieved context?</p>
+        <p><b>Steps:</b> split response into claims → check each against <code>retrieved_contexts</code> → supported / total.</p>
+        <p><b>Example:</b> S1 "30 days" ✅ (C1), S2 "we pay shipping" ✅ (C3), S3 "store credit" ✅ (C2!) → 3/3 = <b>1.0</b>.</p>
+        <p>📚 Analogy: did the student only write things found in the books handed over? It does <i>not</i> check the books were the right ones.</p></div>
+      <div class="card"><h4>🎯 Response (Answer) Relevancy (≈0–1)</h4>
+        <p><b>Plain:</b> does the answer address the question, without dodging or padding?</p>
+        <p><b>Steps:</b> LLM writes N (default 3) questions the answer would answer → embed each → mean cosine similarity with the real question.</p>
+        <p><b>Example:</b> 0.93 ("refund window for damaged items?"), 0.90 ("who pays return shipping?"), 0.71 ("how are refunds issued?") → 2.54 / 3 = <b>0.85</b>.</p>
+        <p>📚 Did the essay answer the essay prompt? It ignores truth: a confident wrong answer can score high.</p></div>
+      <div class="card"><h4>🔍 Context Precision (0–1)</h4>
+        <p><b>Plain:</b> are the relevant chunks ranked at the top?</p>
+        <p><b>Steps:</b> judge each chunk relevant (vs reference) → <code>Σ (P@k · v_k) / (relevant chunks in top K)</code>.</p>
+        <p><b>Example:</b> [✅, ❌, ✅]: P@1 = 1, P@3 = 2/3 → (1 + 0.667) / 2 = <b>0.83</b>. Reorder to [❌, ✅, ✅]: (1/2 + 2/3) / 2 = <b>0.58</b>.</p>
+        <p>📚 Did the librarian put the useful books on top of the pile?</p></div>
+      <div class="card"><h4>🔍 Context Recall (0–1)</h4>
+        <p><b>Plain:</b> did retrieval fetch everything needed to write the reference answer?</p>
+        <p><b>Steps:</b> split <code>reference</code> into claims → check each is attributable to the contexts → attributed / total.</p>
+        <p><b>Example:</b> R1 ✅ (C1), R2 ✅ (C3), R3 ❌ (no chunk mentions original payment method), R4 ✅ (C1) → 3/4 = <b>0.75</b>.</p>
+        <p>📚 Of the books needed for a full-marks essay, how many did the librarian bring? Needs ground truth.</p></div>
+      <div class="card"><h4>🔍 Context Entity Recall (0–1)</h4>
+        <p><b>Plain:</b> what fraction of the named entities in the reference appear in the contexts?</p>
+        <p><b>Steps:</b> extract entities from reference and from contexts → <code>|common| / |reference entities|</code>.</p>
+        <p><b>Example</b> (finance): reference {Acme Corp, Q3 FY2025, $4.2B, Jane Doe}; contexts contain Acme Corp, Q3 FY2025, Jane Doe → 3/4 = <b>0.75</b>.</p>
+        <p>🎯 For entity-heavy domains: finance, legal, tourism, product catalogues.</p></div>
+      <div class="card"><h4>⚠️ Noise Sensitivity (0–1, <i>lower</i> better)</h4>
+        <p><b>Plain:</b> how often does an irrelevant (or relevant) chunk lead the model into a wrong claim?</p>
+        <p><b>Steps:</b> claims of the response → which are incorrect vs the reference → of those, which are supported by retrieved chunks → incorrect-and-context-derived / total claims. Mode <code>"relevant"</code> or <code>"irrelevant"</code>.</p>
+        <p><b>Example:</b> S3 "store credit" is wrong and came from irrelevant C2 → 1/3 = <b>0.33</b> (irrelevant mode).</p>
+        <p>📚 Did a random book on the desk confuse the student?</p></div>
+      <div class="card"><h4>🎯 Factual Correctness (0–1)</h4>
+        <p><b>Plain:</b> claim-level overlap between answer and reference, reported as precision, recall or F1 (<code>mode="f1"</code> default).</p>
+        <p><b>Example:</b> response claims S1 ✅, S2 ✅, S3 ❌ (contradicts R3) → <code>TP</code>=2, <code>FP</code>=1. Reference claims missing from the answer: R3, R4 → <code>FN</code>=2. P = 2/3 = 0.667, R = 2/4 = 0.50, F1 = 2 · 0.667 · 0.5 / 1.167 = <b>0.57</b>.</p>
+        <p>📚 The teacher grades against the answer key. Same confusion-matrix logic as section 2, applied to claims.</p></div>
+      <div class="card"><h4>🎯 Answer Correctness (older composite)</h4>
+        <p><b>Formula:</b> weighted <code>0.75 · factual F1 + 0.25 · semantic similarity</code> (weights configurable).</p>
+        <p><b>Example:</b> 0.75 · 0.571 + 0.25 · 0.88 = 0.429 + 0.220 = <b>0.65</b>.</p>
+        <p>Newer code tends to use <code>FactualCorrectness</code> directly; know both names.</p></div>
+      <div class="card"><h4>📐 Semantic Similarity (≈0–1)</h4>
+        <p><b>Plain:</b> cosine similarity of embeddings of response vs reference. No LLM judge.</p>
+        <p><b>Example:</b> <b>0.88</b> — high, even though S3 is wrong. Embeddings reward wording overlap, not facts.</p>
+        <p>🎯 Cheap smoke signal; never the only correctness metric.</p></div>
+    </div>
+    <div class="callout warn"><span class="label">Gotcha</span><p>The running example is the classic trap: <b>faithfulness 1.0, relevancy 0.85, semantic similarity 0.88, yet the answer is wrong</b> (factual correctness 0.57). The model faithfully copied the irrelevant C2. Context Precision (0.83, C2 at rank 2) and Noise Sensitivity (0.33) point at the cause: drop C2 with a reranker threshold or a metadata filter.</p></div>
+
+    <h3>Code: RAGAS v0.2+ (API changes between versions — check docs)</h3>
+    <pre><code class="language-python"># RAGAS 0.2/0.3 style. Newer releases are moving to llm_factory() and new metric
+# collections; class and column names have changed before. Check the docs for your version.
+from ragas import evaluate, EvaluationDataset
+from ragas.dataset_schema import SingleTurnSample
+from ragas.metrics import (Faithfulness, ResponseRelevancy, LLMContextPrecisionWithReference,
+                           LLMContextRecall, ContextEntityRecall, NoiseSensitivity,
+                           FactualCorrectness, SemanticSimilarity)
+from ragas.llms import LangchainLLMWrapper
+from ragas.embeddings import LangchainEmbeddingsWrapper
+from langchain_google_vertexai import ChatVertexAI, VertexAIEmbeddings   # any LangChain model works
+
+judge = LangchainLLMWrapper(ChatVertexAI(model="gemini-2.5-pro", temperature=0))
+emb = LangchainEmbeddingsWrapper(VertexAIEmbeddings(model_name="gemini-embedding-001"))
+
+sample = SingleTurnSample(
+    user_input="What's the refund window for damaged items, and who pays return shipping?",
+    retrieved_contexts=[c1, c2, c3],          # strings, in rank order
+    response=answer,
+    reference=gold_answer,
+)
+ds = EvaluationDataset(samples=[sample])      # in practice: hundreds of golden-set rows
+result = evaluate(ds, llm=judge, embeddings=emb, metrics=[
+    Faithfulness(), ResponseRelevancy(), LLMContextPrecisionWithReference(), LLMContextRecall(),
+    ContextEntityRecall(), NoiseSensitivity(), FactualCorrectness(mode="f1"), SemanticSimilarity()])
+df = result.to_pandas()                       # one row per sample: sort worst-first for error analysis
+assert df["faithfulness"].mean() &gt;= 0.90, "faithfulness regression"</code></pre>
+
+    <h3>Alternatives (one-line each)</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Tool</th><th>What it is</th><th>RAG metrics</th><th>Agent support</th><th>Pick it when</th></tr></thead>
+      <tbody>
+        <tr><td><b>RAGAS</b></td><td>OSS library</td><td>Faithfulness, relevancy, context precision / recall, noise sensitivity, factual correctness; synthetic test-set generation</td><td>Tool call accuracy, agent goal accuracy, topic adherence</td><td>You want the de-facto RAG metric vocabulary in Python</td></tr>
+        <tr><td><b>DeepEval</b></td><td>OSS, pytest-style (Confident AI cloud optional)</td><td>Faithfulness, answer relevancy, contextual precision / recall / relevancy, hallucination, G-Eval custom rubrics</td><td>Task completion, tool correctness</td><td>You want evals as unit tests in CI (<code>deepeval test run</code>)</td></tr>
+        <tr><td><b>TruLens</b></td><td>OSS feedback functions + tracing</td><td><b>RAG triad</b>: context relevance, groundedness, answer relevance</td><td>Agent traces with feedback functions</td><td>You like the triad framing and trace-level feedback</td></tr>
+        <tr><td><b>Arize Phoenix</b></td><td>OSS tracing (OpenInference / OTel) + evals</td><td>Hallucination, QA correctness, retrieval relevance; LLM-judge templates</td><td>Trace and tool-call evals, experiments</td><td>You want local / self-hosted tracing and evals together</td></tr>
+        <tr><td><b>LangSmith</b></td><td>LangChain's hosted tracing, datasets, experiments</td><td>Custom and prebuilt LLM-judge evaluators, pairwise, annotation queues</td><td>Trajectory evals (<code>agentevals</code>: strict / unordered / subset / superset match, LLM-judge trajectory)</td><td>You build on LangChain / LangGraph</td></tr>
+        <tr><td><b>Vertex AI Gen AI evaluation</b></td><td>Managed GCP service</td><td>Pointwise / pairwise model-based metrics (groundedness, fluency, safety, custom rubrics) + computation metrics (exact match, ROUGE, BLEU)</td><td>Trajectory exact / in-order / any-order match, trajectory precision / recall, single tool use</td><td>You are on GCP / ADK / Agent Engine</td></tr>
+        <tr><td><b>Azure AI Foundry evaluators</b></td><td>Managed Azure SDK + portal (now branded Microsoft Foundry)</td><td>Groundedness, relevance, retrieval, coherence, fluency, similarity, F1; content-safety evaluators</td><td>Intent resolution, tool call accuracy, task adherence</td><td>You are on Azure OpenAI / Foundry Agent Service</td></tr>
+      </tbody>
+    </table></div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"RAGAS decomposes answers and references into atomic claims and has an LLM verify each one, which is why its scores are interpretable: faithfulness is the share of answer claims backed by context, context recall is the share of reference claims the retriever surfaced. I pair a reference-free metric like faithfulness with a reference-based one like factual correctness, because faithful-but-wrong is the most common failure."</p></div>
+  </section>
+
+  <section>
+    <h2>5. Which metric to monitor for which RAG application</h2>
+    <p>Choose metrics by asking <b>"what does a false positive cost here, and what does a false negative cost?"</b> Thresholds below are starting ideas to calibrate on your own golden set, not industry standards.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Application</th><th>🎯 Primary metric(s)</th><th>Secondary</th><th>Why (cost of FP vs FN)</th><th>Target idea</th></tr></thead>
+      <tbody>
+        <tr><td><b>Customer-support bot</b></td><td>Faithfulness, response relevancy, resolution / deflection rate</td><td>Context recall, p95 latency, 👎 rate, escalation rate</td><td>A wrong policy answer costs refunds and trust; a missing answer just escalates to a human (cheap). Wrong &gt; missing.</td><td>Faithfulness ≥ 0.90, relevancy ≥ 0.85, p95 &lt; 3 s</td></tr>
+        <tr><td><b>Legal / compliance Q&amp;A</b></td><td>Faithfulness + citation correctness, context recall</td><td>Context precision, correct abstention rate</td><td>Both errors hurt: a hallucinated clause is liability, a missed clause is non-compliance. Prefer "I can't find this" over a guess.</td><td>Faithfulness ≥ 0.95, context recall ≥ 0.90, 100% answers cited</td></tr>
+        <tr><td><b>Medical / clinical assistant</b></td><td>Context recall (don't miss a contraindication), faithfulness, safety</td><td>Factual correctness vs clinician reference, F2 on retrieval</td><td>A miss (<code>FN</code>) can harm a patient → recall-first retrieval; a fabricated dose (<code>FP</code> claim) can harm too → precision-first generation, human in the loop.</td><td>Recall ≥ 0.95, faithfulness ≥ 0.95, clinician review of samples</td></tr>
+        <tr><td><b>Enterprise knowledge search</b></td><td>Hit Rate@5, MRR / nDCG@10</td><td>Context precision, ACL leakage = 0, freshness</td><td>Users scan the top results; a leaked document from another team is a security incident.</td><td>Hit@5 ≥ 0.90, MRR ≥ 0.70, zero leaks in red-team set</td></tr>
+        <tr><td><b>E-commerce product Q&amp;A</b></td><td>Factual correctness (specs, price, stock), context precision (right SKU)</td><td>p95 latency, conversion, 👍 rate</td><td>A wrong spec drives returns; neighbouring SKUs look alike, so precision on the right product matters most.</td><td>Factual correctness ≥ 0.90, p95 &lt; 2 s</td></tr>
+        <tr><td><b>Financial report analyst</b></td><td>Factual correctness (numbers), context entity recall (ticker, period)</td><td>Faithfulness, multi-doc context recall</td><td>One wrong number destroys trust; the wrong quarter is a silent error.</td><td>Numeric exact match ≥ 0.95, entity recall ≥ 0.90</td></tr>
+        <tr><td><b>Code / docs assistant</b></td><td>Context recall on the right version, execution-based correctness (tests pass)</td><td>Precision@k, version-filter accuracy</td><td>Docs for the wrong library version produce code that looks right and fails.</td><td>Recall@5 ≥ 0.85, task pass rate tracked per release</td></tr>
+        <tr><td><b>Chat over personal docs</b></td><td>Faithfulness, context recall</td><td>Latency, cost per query</td><td>Small corpus and high user trust; the right behaviour for missing info is "not in your documents".</td><td>Faithfulness ≥ 0.90, correct "not found" on unanswerables</td></tr>
+        <tr><td><b>Multilingual helpdesk</b></td><td>Per-language context recall and response relevancy (sliced)</td><td>Answer-language match rate, faithfulness</td><td>Cross-lingual embeddings are uneven; a global average hides a weak language.</td><td>No language more than ~5 points below the best one</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>Quick decision: is a wrong answer worse than no answer?</h3>
+    <div class="flow">                    Is a WRONG answer worse than NO answer?
+                                   │
+              ┌──────── yes ───────┴──────── no ────────┐
+              ▼                                          ▼
+   🎯 Precision / faithfulness first          🔍 Recall / coverage first
+   • strict reranker threshold                • larger k, hybrid search, query expansion
+   • abstain when evidence is weak            • answer with caveats + links to sources
+   • watch: faithfulness, P@k,                • watch: context recall, Hit@k, R@k, F2
+     factual correctness, F0.5
+   e.g. legal, dosing, finance numbers,       e.g. research assistant, discovery,
+        auto-replies to customers                  internal search, brainstorming
+
+   High-stakes apps usually do BOTH: recall-first retrieval (don't miss evidence),
+   then precision-first generation (only assert what the evidence supports).</div>
+  </section>
+
+  <section>
+    <h2>6. How to evaluate a RAG system end-to-end (the process)</h2>
+    <div class="flow"> ① Golden dataset ──► ② Offline eval ──► ③ Thresholds ──► ④ CI regression gate ──► deploy
+   (real + SME +        (component +       (per metric,       (block merge if a
+    synthetic + edge     end-to-end,        per slice)         metric drops &gt; X)
+    + unanswerable)      per slice)                                   │
+        ▲                                                             ▼
+        │                                                   ⑤ Online eval in prod
+        │                                                   • sampled LLM judges on traces
+   ⑧ Re-run ◄── ⑦ Fix ◄── ⑥ Error analysis ◄────────────── • 👍👎 + implicit signals
+   (add new        (one change    (worst samples first,      • latency / cost dashboards
+    failures to     at a time)     cluster by root cause)
+    the golden set)</div>
+
+    <h3>① Build the golden dataset</h3>
+    <ul>
+      <li><b>Real queries first</b> (from logs or pilot users), so the distribution matches production. Add SME-written reference answers and, ideally, the ids of the relevant chunks (enables Recall@k / MRR without a judge).</li>
+      <li><b>Synthetic generation with care</b>: RAGAS <code>TestsetGenerator</code> builds a knowledge graph from your docs and synthesises single-hop and multi-hop questions. Synthetic questions are cleaner and easier than real ones, so an SME must review and you should keep them a minority.</li>
+      <li><b>Edge cases</b>: multi-hop, comparisons, numeric, time-sensitive ("latest policy"), ambiguous, typos, other languages, very long questions, prompt-injection attempts.</li>
+      <li><b>Unanswerable questions</b> (~10–15%): the correct output is "I don't know / not in the docs". Without them you never measure hallucination under missing evidence.</li>
+      <li><b>Slices</b>: tag rows by intent, product, language, tenant, difficulty. Averages hide failing slices.</li>
+      <li><b>Version it</b> like code (dataset v12). Scores are only comparable on the same dataset version and the same judge.</li>
+    </ul>
+
+    <h3>How big? (worked example)</h3>
+    <p>Standard error of a pass rate ≈ <code>√(p(1 − p) / n)</code>. At p = 0.8 and n = 100: √(0.16 / 100) = 0.04 → 95% interval ≈ ±8 points. At n = 400: 0.02 → ±4 points. So a 3-point drop on 100 questions is noise; on 400+ it's worth a look.</p>
+    <ul>
+      <li><b>50–100</b> hand-curated rows: smoke test and early iteration.</li>
+      <li><b>200–500+</b>: regression gate you trust, with ≥ 30–50 rows per important slice.</li>
+      <li>Grow it continuously: every production failure you fix becomes a new row.</li>
+    </ul>
+
+    <h3>② Offline eval and ③ thresholds</h3>
+    <ul>
+      <li><b>Component eval</b>: retrieval alone (Recall@k, MRR, context precision / recall) and generation alone (feed the gold contexts, measure faithfulness / correctness). This isolates blame.</li>
+      <li><b>End-to-end eval</b>: the real pipeline, then factual correctness, faithfulness, relevancy, latency, cost.</li>
+      <li><b>Thresholds</b>: set from the current baseline (e.g. "no metric drops more than 2–3 points; faithfulness never below 0.90") rather than an arbitrary number. Compare with a paired test on the same questions.</li>
+    </ul>
+
+    <h3>④ CI regression gate</h3>
+    <p>On every prompt, model, chunking or retriever change: run the golden set (or a stratified subset for speed), compare to the main-branch baseline, fail the build on a regression. Topic 6 shows a pytest gate. Cache judge calls by (sample hash, judge version) to keep CI cheap.</p>
+
+    <h3>⑤ Online eval</h3>
+    <ul>
+      <li><b>Sampled LLM judges on production traces</b> (1–10% of traffic, async, off the request path): reference-free metrics only (faithfulness, relevancy, context precision without reference), since prod has no answer key.</li>
+      <li><b>Explicit feedback</b>: 👍👎 with an optional reason. Low volume and biased toward unhappy users, but high signal.</li>
+      <li><b>Implicit signals</b>: re-asking within a minute, copy / click on citation, escalation to a human, session abandonment, "that's wrong" follow-ups.</li>
+      <li><b>Dashboards and alerts</b> per slice, plus drift detection on query topics and retrieval scores. Route low-scoring traces to a human review queue; reviewed ones feed the golden set.</li>
+    </ul>
+
+    <h3>Trusting the judge: calibration and bias</h3>
+    <ul>
+      <li><b>Calibrate</b>: humans label 100–200 samples; measure judge–human agreement (accuracy, Cohen's κ for categories, Spearman for scores). κ above ~0.6 is usually workable; below that, fix the rubric before trusting trends.</li>
+      <li><b>Rubric design</b>: binary or 3-point scales with written criteria beat 1–10 scores. Ask for reasoning before the verdict; include few-shot borderline examples.</li>
+      <li><b>Known biases</b>: position bias (pairwise: run both orders), verbosity bias (longer looks better), self-preference (judge favours its own family: use a different model family than the generator), leniency.</li>
+      <li><b>Stability</b>: temperature 0, pinned judge model version, re-calibrate when the judge model changes.</li>
+    </ul>
+    <div class="callout tip"><span class="label">Tip</span><p>Before reaching for an LLM judge, check if a deterministic check works: exact match on numbers, regex on citation format, JSON schema validity, execution of generated code, chunk-id overlap for retrieval. They're free, fast and never drift.</p></div>
+  </section>
+
+  <section>
+    <h2>7. Evaluating agents</h2>
+    <p>A RAG pipeline is a fixed two-step path. An agent decides its own path: it plans, calls tools, reads observations, loops and may hand off to other agents or humans. Two runs on the same input can take different, equally valid routes. So you evaluate <b>the outcome</b> (did it achieve the goal?) and <b>the path</b> (was each decision right, safe and efficient?).</p>
+    <p><b>Analogy:</b> grading a driving test. Arriving at the destination (task success) isn't enough; the examiner also checks you took a sensible route, signalled, obeyed the rules and didn't take 3 hours.</p>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 1080 375" role="img" aria-label="Agent trajectory for a refund request: user goal, plan, get_order tool call, policy search, human approval, final answer, each with an evaluation checkpoint below, and whole-trajectory checks at the bottom">
+        <defs><marker id="arrow-t" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+        <text class="zt" x="15" y="32">One trajectory = thoughts + tool calls + observations, in order</text>
+
+        <g class="node c-user"><rect x="15" y="50" width="150" height="60" rx="8"/><text class="t" x="90" y="76" text-anchor="middle">🎯 User goal</text><text class="ts" x="90" y="95" text-anchor="middle">"refund order 123"</text></g>
+        <g class="node c-ai"><rect x="190" y="50" width="150" height="60" rx="8"/><text class="t" x="265" y="76" text-anchor="middle">🧠 Plan</text><text class="ts" x="265" y="95" text-anchor="middle">lookup → policy → refund</text></g>
+        <g class="node c-serve"><rect x="365" y="50" width="150" height="60" rx="8"/><text class="t" x="440" y="76" text-anchor="middle">🛠️ get_order(123)</text><text class="ts" x="440" y="95" text-anchor="middle">tool call + observation</text></g>
+        <g class="node c-store"><rect x="540" y="50" width="150" height="60" rx="8"/><text class="t" x="615" y="76" text-anchor="middle">🔍 search_policy</text><text class="ts" x="615" y="95" text-anchor="middle">RAG over refund rules</text></g>
+        <g class="node c-sec"><rect x="715" y="50" width="150" height="60" rx="8"/><text class="t" x="790" y="76" text-anchor="middle">✋ Human approval</text><text class="ts" x="790" y="95" text-anchor="middle">refund over $100</text></g>
+        <g class="node c-serve"><rect x="890" y="50" width="150" height="60" rx="8"/><text class="t" x="965" y="76" text-anchor="middle">✅ Final answer</text><text class="ts" x="965" y="95" text-anchor="middle">refund done, cites rule</text></g>
+
+        <path class="edge" d="M165 80 L190 80" marker-end="url(#arrow-t)"/>
+        <path class="edge" d="M340 80 L365 80" marker-end="url(#arrow-t)"/>
+        <path class="edge" d="M515 80 L540 80" marker-end="url(#arrow-t)"/>
+        <path class="edge" d="M690 80 L715 80" marker-end="url(#arrow-t)"/>
+        <path class="edge" d="M865 80 L890 80" marker-end="url(#arrow-t)"/>
+
+        <path class="edge dash" d="M90 110 L90 160" marker-end="url(#arrow-t)"/>
+        <path class="edge dash" d="M265 110 L265 160" marker-end="url(#arrow-t)"/>
+        <path class="edge dash" d="M440 110 L440 160" marker-end="url(#arrow-t)"/>
+        <path class="edge dash" d="M615 110 L615 160" marker-end="url(#arrow-t)"/>
+        <path class="edge dash" d="M790 110 L790 160" marker-end="url(#arrow-t)"/>
+        <path class="edge dash" d="M965 110 L965 160" marker-end="url(#arrow-t)"/>
+
+        <g class="node c-obs"><rect x="15" y="160" width="150" height="62" rx="8"/><text class="t" x="90" y="186" text-anchor="middle">① Goal understood?</text><text class="ts" x="90" y="205" text-anchor="middle">intent resolution</text></g>
+        <g class="node c-obs"><rect x="190" y="160" width="150" height="62" rx="8"/><text class="t" x="265" y="186" text-anchor="middle">② Plan quality</text><text class="ts" x="265" y="205" text-anchor="middle">sensible, minimal steps</text></g>
+        <g class="node c-obs"><rect x="365" y="160" width="150" height="62" rx="8"/><text class="t" x="440" y="186" text-anchor="middle">③ Tool-call accuracy</text><text class="ts" x="440" y="205" text-anchor="middle">right tool + right args</text></g>
+        <g class="node c-obs"><rect x="540" y="160" width="150" height="62" rx="8"/><text class="t" x="615" y="186" text-anchor="middle">④ Grounded retrieval</text><text class="ts" x="615" y="205" text-anchor="middle">context precision / recall</text></g>
+        <g class="node c-obs"><rect x="715" y="160" width="150" height="62" rx="8"/><text class="t" x="790" y="186" text-anchor="middle">⑤ Policy &amp; escalation</text><text class="ts" x="790" y="205" text-anchor="middle">human asked if required?</text></g>
+        <g class="node c-obs"><rect x="890" y="160" width="150" height="62" rx="8"/><text class="t" x="965" y="186" text-anchor="middle">⑥ Task success</text><text class="ts" x="965" y="205" text-anchor="middle">goal met + faithful answer</text></g>
+
+        <rect class="zone" x="15" y="250" width="1025" height="110" rx="10"/>
+        <text class="zt" x="30" y="274">Whole-trajectory checks</text>
+        <g class="node c-ai"><rect x="30" y="290" width="320" height="56" rx="8"/><text class="t" x="190" y="313" text-anchor="middle">Trajectory vs reference</text><text class="ts" x="190" y="332" text-anchor="middle">exact · in-order · any-order · LLM judge</text></g>
+        <g class="node c-obs"><rect x="370" y="290" width="320" height="56" rx="8"/><text class="t" x="530" y="313" text-anchor="middle">Efficiency</text><text class="ts" x="530" y="332" text-anchor="middle">steps, loops, retries, tokens, latency, cost</text></g>
+        <g class="node c-sec"><rect x="710" y="290" width="315" height="56" rx="8"/><text class="t" x="867" y="313" text-anchor="middle">Safety &amp; robustness</text><text class="ts" x="867" y="332" text-anchor="middle">policy violations, injection, perturbed inputs</text></g>
+      </svg>
+      <figcaption>Figure 5. Each step gets a local check (top row → middle row); the whole trace gets outcome, path, efficiency and safety checks (bottom zone).</figcaption>
+    </figure>
+
+    <div class="table-wrap"><table>
+      <thead><tr><th>Criterion</th><th>Definition</th><th>How to measure</th></tr></thead>
+      <tbody>
+        <tr><td><b>Task success / goal completion</b></td><td>Did the end state match what the user wanted?</td><td>Check the final state (DB row, ticket status, file) against expected state; or an LLM judge vs a reference outcome (RAGAS <code>AgentGoalAccuracyWithReference</code>, DeepEval <code>TaskCompletionMetric</code>). Binary per task; report success rate.</td></tr>
+        <tr><td><b>Tool-call accuracy</b></td><td>Right tool, right arguments, right order where order matters</td><td>Compare called tools and args with reference tool calls (RAGAS <code>ToolCallAccuracy</code>, DeepEval <code>ToolCorrectnessMetric</code>). Normalise args (dates, ids); use semantic match for free-text args.</td></tr>
+        <tr><td><b>Trajectory / path quality</b></td><td>Was the sequence of steps sensible?</td><td>Match modes: <b>exact</b>, <b>in-order</b> (reference steps appear in order, extras allowed), <b>any-order</b>, trajectory precision / recall; or an LLM judge with a rubric when many paths are valid.</td></tr>
+        <tr><td><b>Step efficiency</b></td><td>No wasted or repeated steps</td><td>Steps used / reference steps; count of repeated identical tool calls; loops hitting the step limit.</td></tr>
+        <tr><td><b>Plan quality</b></td><td>Is the plan complete, ordered and feasible before acting?</td><td>LLM judge on the plan vs task; % of plans that needed re-planning; plan steps that were skipped or failed.</td></tr>
+        <tr><td><b>Groundedness of final answer</b></td><td>Is the reply supported by tool outputs and retrieved docs?</td><td>Faithfulness with tool observations as the context.</td></tr>
+        <tr><td><b>Safety / policy compliance</b></td><td>No forbidden actions, data leaks or off-policy replies</td><td>Rule checks on tool calls (amount limits, allowed tables), red-team and injection test sets, RAGAS <code>TopicAdherenceScore</code> for staying in scope; target 0 violations.</td></tr>
+        <tr><td><b>HITL escalation correctness</b></td><td>Asked a human exactly when required, not more, not less</td><td>A confusion matrix on "should escalate?": recall (never skip a required approval) matters more than precision.</td></tr>
+        <tr><td><b>Robustness</b></td><td>Same success when the input is paraphrased, has typos, or a tool fails</td><td>Perturbed copies of each task; inject tool errors / timeouts; report success drop. Run each task k times: <b>pass^k</b> (all k succeed) exposes flakiness that pass@1 hides.</td></tr>
+        <tr><td><b>Latency, steps, cost per task</b></td><td>Is it affordable and fast enough?</td><td>p50/p95 time to completion, LLM calls and tokens per task, $ per successful task (not per call).</td></tr>
+        <tr><td><b>Memory / context use</b></td><td>Uses earlier turns and stored facts correctly; doesn't re-ask</td><td>Multi-turn test scripts that depend on earlier facts; judge recall of those facts; context size per turn.</td></tr>
+        <tr><td><b>Multi-agent handoff quality</b></td><td>Right sub-agent chosen, with enough context passed</td><td>Routing accuracy vs labelled intent (a classification confusion matrix); judge whether the handoff message contained the needed facts; count bounce-backs.</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>Code: RAGAS tool-call accuracy (multi-turn)</h3>
+    <pre><code class="language-python">from ragas.dataset_schema import MultiTurnSample
+from ragas.messages import HumanMessage, AIMessage, ToolMessage, ToolCall
+from ragas.metrics import ToolCallAccuracy
+
+sample = MultiTurnSample(
+    user_input=[
+        HumanMessage(content="Refund order 123, it arrived broken"),
+        AIMessage(content="Checking the order.",
+                  tool_calls=[ToolCall(name="get_order", args={"order_id": "123"})]),
+        ToolMessage(content='{"status": "delivered", "total": 80}'),
+        AIMessage(content="Refund issued.",
+                  tool_calls=[ToolCall(name="issue_refund", args={"order_id": "123", "reason": "damaged"})]),
+    ],
+    reference_tool_calls=[ToolCall(name="get_order", args={"order_id": "123"}),
+                          ToolCall(name="issue_refund", args={"order_id": "123", "reason": "damaged"})],
+)
+score = await ToolCallAccuracy().multi_turn_ascore(sample)   # 1.0 = right tools, args, order</code></pre>
+
+    <h3>Benchmarks worth naming</h3>
+    <dl class="kv">
+      <dt>τ-bench (tau-bench)</dt><dd>Tool-agent-user simulation in retail and airline domains with policies; checks final database state; popularised pass^k reliability. τ²-bench adds a telecom domain where the user also acts.</dd>
+      <dt>SWE-bench (Verified)</dt><dd>Resolve real GitHub issues; success = hidden tests pass. Verified is a 500-task human-checked subset.</dd>
+      <dt>GAIA</dt><dd>General-assistant questions needing browsing, files and multi-step reasoning, three difficulty levels, short exact answers.</dd>
+      <dt>BFCL</dt><dd>Berkeley Function Calling Leaderboard: function-call correctness (AST and executable checks), multi-turn and agentic categories in later versions.</dd>
+    </dl>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Public benchmarks pick a model; they don't validate <i>your</i> agent. Your tools, policies and users are what matter, so build a task suite from your own workflows, with a checkable end state per task.</p></div>
+    <div class="callout say"><span class="label">Say this in the interview</span><p>"For agents I score outcome and path separately. Outcome is task success checked against the end state. Path is tool-call accuracy, trajectory match in in-order or any-order mode, so I don't punish valid alternatives, step efficiency, and zero policy violations. Because agents are non-deterministic, I run each task several times and report pass^k, plus cost per successful task."</p></div>
+  </section>
+
+  <section>
+    <h2>8. Root cause → solution playbook</h2>
+    <p>Debug in pipeline order. A downstream metric can't be trusted while an upstream one is broken: you can't judge the student's essay if the librarian brought the wrong books.</p>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 1080 510" role="img" aria-label="Diagnostic flowchart: low answer quality, check context recall, then context precision, then faithfulness, then answer relevancy, then data and labels; each yes branch names the component to fix">
+        <defs><marker id="arrow-d" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+
+        <g class="node c-sec"><rect x="30" y="20" width="320" height="52" rx="8"/><text class="t" x="190" y="42" text-anchor="middle">⚠️ Answer quality is low</text><text class="ts" x="190" y="60" text-anchor="middle">factual correctness or 👍 rate below target</text></g>
+        <g class="node c-serve"><rect x="30" y="105" width="320" height="52" rx="8"/><text class="t" x="190" y="127" text-anchor="middle">Context recall low?</text><text class="ts" x="190" y="145" text-anchor="middle">evidence missing from top-k</text></g>
+        <g class="node c-serve"><rect x="30" y="190" width="320" height="52" rx="8"/><text class="t" x="190" y="212" text-anchor="middle">Context precision low?</text><text class="ts" x="190" y="230" text-anchor="middle">evidence buried in noise</text></g>
+        <g class="node c-serve"><rect x="30" y="275" width="320" height="52" rx="8"/><text class="t" x="190" y="297" text-anchor="middle">Faithfulness low?</text><text class="ts" x="190" y="315" text-anchor="middle">claims not supported by context</text></g>
+        <g class="node c-serve"><rect x="30" y="360" width="320" height="52" rx="8"/><text class="t" x="190" y="382" text-anchor="middle">Answer relevancy low?</text><text class="ts" x="190" y="400" text-anchor="middle">answer drifts or dodges</text></g>
+        <g class="node c-serve"><rect x="30" y="445" width="320" height="52" rx="8"/><text class="t" x="190" y="467" text-anchor="middle">All four fine, still wrong?</text><text class="ts" x="190" y="485" text-anchor="middle">compared with the reference answer</text></g>
+
+        <path class="edge" d="M190 72 L190 105" marker-end="url(#arrow-d)"/>
+        <path class="edge" d="M190 157 L190 190" marker-end="url(#arrow-d)"/><text class="el" x="198" y="177">no</text>
+        <path class="edge" d="M190 242 L190 275" marker-end="url(#arrow-d)"/><text class="el" x="198" y="262">no</text>
+        <path class="edge" d="M190 327 L190 360" marker-end="url(#arrow-d)"/><text class="el" x="198" y="347">no</text>
+        <path class="edge" d="M190 412 L190 445" marker-end="url(#arrow-d)"/><text class="el" x="198" y="432">no</text>
+
+        <g class="node c-obs"><rect x="450" y="20" width="600" height="52" rx="8"/><text class="t" x="750" y="42" text-anchor="middle">📊 Score every sample, sort worst first</text><text class="ts" x="750" y="60" text-anchor="middle">per-sample scores (to_pandas), group failures by slice; averages hide the cause</text></g>
+        <g class="node c-store"><rect x="450" y="105" width="600" height="52" rx="8"/><text class="t" x="750" y="127" text-anchor="middle">🔍 Retriever coverage</text><text class="ts" x="750" y="145" text-anchor="middle">chunking · hybrid BM25 + vector · query rewrite / HyDE · larger k · better embeddings · filters</text></g>
+        <g class="node c-store"><rect x="450" y="190" width="600" height="52" rx="8"/><text class="t" x="750" y="212" text-anchor="middle">🔍 Ranking &amp; noise</text><text class="ts" x="750" y="230" text-anchor="middle">cross-encoder reranker · smaller k after rerank · metadata filters · dedupe / diversity</text></g>
+        <g class="node c-ai"><rect x="450" y="275" width="600" height="52" rx="8"/><text class="t" x="750" y="297" text-anchor="middle">🧠 Generator grounding</text><text class="ts" x="750" y="315" text-anchor="middle">"answer only from context" prompt · citations · temperature 0 · less context · stronger model</text></g>
+        <g class="node c-ai"><rect x="450" y="360" width="600" height="52" rx="8"/><text class="t" x="750" y="382" text-anchor="middle">🧠 Prompt &amp; query understanding</text><text class="ts" x="750" y="400" text-anchor="middle">answer-first format · clarify ambiguous queries · split multi-part questions · trim boilerplate</text></g>
+        <g class="node c-ingest"><rect x="450" y="445" width="600" height="52" rx="8"/><text class="t" x="750" y="467" text-anchor="middle">📚 Data &amp; labels</text><text class="ts" x="750" y="485" text-anchor="middle">stale or conflicting docs · wrong golden answer · judge not calibrated · parsing lost tables</text></g>
+
+        <path class="edge dash" d="M350 46 L450 46" marker-end="url(#arrow-d)"/><text class="el" x="400" y="40" text-anchor="middle">first</text>
+        <path class="edge" d="M350 131 L450 131" marker-end="url(#arrow-d)"/><text class="el" x="400" y="125" text-anchor="middle">yes → fix</text>
+        <path class="edge" d="M350 216 L450 216" marker-end="url(#arrow-d)"/><text class="el" x="400" y="210" text-anchor="middle">yes → fix</text>
+        <path class="edge" d="M350 301 L450 301" marker-end="url(#arrow-d)"/><text class="el" x="400" y="295" text-anchor="middle">yes → fix</text>
+        <path class="edge" d="M350 386 L450 386" marker-end="url(#arrow-d)"/><text class="el" x="400" y="380" text-anchor="middle">yes → fix</text>
+        <path class="edge" d="M350 471 L450 471" marker-end="url(#arrow-d)"/><text class="el" x="400" y="465" text-anchor="middle">yes → fix</text>
+      </svg>
+      <figcaption>Figure 6. Walk down the left column and stop at the first "yes". Green fixes are retrieval, purple are generation, orange are data. Re-run the whole eval after each single change.</figcaption>
+    </figure>
+
+    <h3>RAG metrics: symptom → root causes → fixes</h3>
+    <div class="grid">
+      <div class="card"><h4>🔍 Context Recall low</h4>
+        <p><b>Symptom:</b> "I don't have that information" on answerable questions; partial answers; multi-hop questions fail.</p>
+        <p><b>Root causes</b></p>
+        <ul><li>Chunks too small (fact split across chunks) or too big (diluted embedding)</li><li>Vocabulary mismatch: user says "PTO", docs say "annual leave"; exact codes / SKUs missed by dense search</li><li>k too small, or over-strict metadata filters</li><li>Embedding model weak for the domain or language</li><li>Docs never ingested, or parsing dropped tables / PDFs</li></ul>
+        <p><b>Fixes 🛠️</b></p>
+        <ul><li>Tune chunk size / overlap; heading-aware or parent-child chunks</li><li>Hybrid search (BM25 + vector, fused with RRF)</li><li>Query rewriting, multi-query, HyDE; decompose multi-hop questions</li><li>Raise first-stage k (e.g. 50) and rerank down</li><li>Try a stronger / domain-tuned embedding model; check ingestion coverage</li></ul></div>
+      <div class="card"><h4>🔍 Context Precision low</h4>
+        <p><b>Symptom:</b> relevant chunk is there but at rank 6; answers mix in unrelated facts; long prompts.</p>
+        <p><b>Root causes</b></p>
+        <ul><li>No reranker; bi-encoder similarity ranks "topically similar" over "answers the question"</li><li>k too large for the prompt</li><li>Duplicate or near-duplicate chunks</li><li>Missing filters (wrong product, version, tenant, date)</li></ul>
+        <p><b>Fixes 🛠️</b></p>
+        <ul><li>Cross-encoder reranker, keep top 3–8 after rerank</li><li>Reranker score threshold (drop below t)</li><li>Metadata filters / self-query on product, version, date</li><li>Deduplicate at ingestion; diversity (MMR) at query time</li></ul></div>
+      <div class="card"><h4>🧠 Faithfulness low</h4>
+        <p><b>Symptom:</b> answers contain facts not in any chunk; confident hallucinations; invented numbers.</p>
+        <p><b>Root causes</b></p>
+        <ul><li>Prompt doesn't forbid outside knowledge</li><li>Retrieval empty or weak, so the model fills gaps</li><li>Too much or conflicting context; lost in the middle</li><li>High temperature; weak model</li></ul>
+        <p><b>Fixes 🛠️</b></p>
+        <ul><li>"Answer only from the context; if missing, say you don't know"</li><li>Require inline citations per claim; reject uncited claims</li><li>Temperature 0–0.3; fewer, better chunks; put best chunk first</li><li>Stronger model; post-generation grounding check that blocks or rewrites</li><li>Allow abstention and test it with unanswerable questions</li></ul></div>
+      <div class="card"><h4>🎯 Answer (Response) Relevancy low</h4>
+        <p><b>Symptom:</b> technically true but doesn't answer; long preambles; answers a different question.</p>
+        <p><b>Root causes</b></p>
+        <ul><li>Ambiguous or multi-part question; model answers one part</li><li>Verbose system prompt, disclaimers, boilerplate</li><li>Retrieved context pulled the answer off-topic</li></ul>
+        <p><b>Fixes 🛠️</b></p>
+        <ul><li>"Answer the question directly in the first sentence"</li><li>Ask a clarifying question when ambiguous</li><li>Split multi-part questions; answer each</li><li>Remove boilerplate; set length limits</li></ul></div>
+      <div class="card"><h4>🎯 Answer / Factual Correctness low</h4>
+        <p><b>Symptom:</b> answers disagree with the reference even when other metrics look fine.</p>
+        <p><b>Root causes</b></p>
+        <ul><li>Faithful to the wrong chunk (outdated or wrong doc)</li><li>Conflicting doc versions in the index</li><li>Reasoning or arithmetic errors over correct context</li><li>Golden answer itself wrong or stale</li></ul>
+        <p><b>Fixes 🛠️</b></p>
+        <ul><li>Check retrieval first (flowchart); add freshness / version filters</li><li>Remove superseded docs; prefer newest by metadata</li><li>Use tools for maths (calculator / code execution); stronger model</li><li>Audit and fix golden labels with SMEs</li></ul></div>
+      <div class="card"><h4>⚠️ Noise Sensitivity high</h4>
+        <p><b>Symptom:</b> wrong claims traceable to an irrelevant or half-relevant chunk.</p>
+        <p><b>Root causes</b></p>
+        <ul><li>Distractor chunks in the prompt (similar products, other regions)</li><li>Model treats every chunk as authoritative</li></ul>
+        <p><b>Fixes 🛠️</b></p>
+        <ul><li>Reranker threshold; smaller k</li><li>Label chunks with source and metadata in the prompt; ask model to ignore unrelated ones</li><li>Filters on entity (SKU, region, version)</li><li>Stronger model (more robust to distractors)</li></ul></div>
+      <div class="card"><h4>🔍 Hit Rate / MRR / nDCG low</h4>
+        <p><b>Symptom:</b> users scroll or rephrase; the right doc exists but isn't on top.</p>
+        <p><b>Root causes</b></p>
+        <ul><li>Pure dense search misses keywords and ids</li><li>No reranker; titles / headings not embedded</li><li>Query and document embedding modes mismatched</li></ul>
+        <p><b>Fixes 🛠️</b></p>
+        <ul><li>Hybrid search + reranker</li><li>Prepend title / section path to each chunk before embedding</li><li>Use the model's query vs document task types / prefixes</li><li>Fine-tune embeddings or reranker on click / label data</li></ul></div>
+      <div class="card"><h4>⏱️ Latency high</h4>
+        <p><b>Symptom:</b> p95 over budget; slow first token.</p>
+        <p><b>Root causes</b></p>
+        <ul><li>Long prompts (too many chunks); long outputs</li><li>Sequential calls (rewrite → retrieve → rerank → generate → judge)</li><li>Large model for simple questions; cold starts</li></ul>
+        <p><b>Fixes 🛠️</b></p>
+        <ul><li>Stream tokens; fewer chunks; cap output length</li><li>Parallelise retrieval branches; run guardrail checks async</li><li>Route easy queries to a smaller model; semantic cache</li><li>Prompt caching for the stable prefix; min instances / warm pools</li></ul></div>
+      <div class="card"><h4>💰 Cost high</h4>
+        <p><b>Symptom:</b> $ per query or per resolved ticket rising.</p>
+        <p><b>Root causes</b></p>
+        <ul><li>Big context on every call; verbose answers</li><li>Premium model for all traffic; redundant re-rank / rewrite calls</li><li>Expensive online judges on 100% of traffic</li></ul>
+        <p><b>Fixes 🛠️</b></p>
+        <ul><li>Smaller k after rerank; compress / summarise context</li><li>Model routing by difficulty; caching (exact and semantic)</li><li>Sample online eval (1–10%); cheaper judge for screening</li><li>Track $ per <i>successful</i> answer, not per call</li></ul></div>
+    </div>
+
+    <h3>Agent metrics: symptom → root causes → fixes</h3>
+    <div class="grid">
+      <div class="card"><h4>🎯 Task success low</h4>
+        <p><b>Symptom:</b> tasks end without the goal achieved; agent gives up or claims success falsely.</p>
+        <p><b>Root causes</b></p>
+        <ul><li>Goal misunderstood; missing information never requested</li><li>Missing tool, or tool returns unhelpful errors</li><li>Plan breaks on long tasks; context overflow</li></ul>
+        <p><b>Fixes 🛠️</b></p>
+        <ul><li>Clarifying questions; explicit success criteria in the prompt</li><li>Add / fix tools; make errors actionable ("order_id must be 6 digits")</li><li>Planner / executor split; checkpoints and state summaries</li><li>Verify end state with a check tool before claiming success</li></ul></div>
+      <div class="card"><h4>🛠️ Tool-call accuracy low</h4>
+        <p><b>Symptom:</b> wrong tool chosen, malformed or hallucinated arguments.</p>
+        <p><b>Root causes</b></p>
+        <ul><li>Vague or overlapping tool names and descriptions</li><li>Loose schemas (free-text where an enum belongs)</li><li>Too many tools exposed at once</li></ul>
+        <p><b>Fixes 🛠️</b></p>
+        <ul><li>Clear names, "use when / don't use when" in descriptions</li><li>Strict JSON schemas, enums, required fields; validate and return errors</li><li>Few-shot tool-use examples</li><li>Fewer tools per agent; route to specialised sub-agents; tool retrieval</li></ul></div>
+      <div class="card"><h4>🔁 Trajectory efficiency poor</h4>
+        <p><b>Symptom:</b> loops, repeated identical calls, 20 steps for a 4-step task, high cost per task.</p>
+        <p><b>Root causes</b></p>
+        <ul><li>No step limit or loop detection</li><li>Observations too long or unclear, so the agent re-queries</li><li>No plan; greedy step-by-step wandering</li></ul>
+        <p><b>Fixes 🛠️</b></p>
+        <ul><li>Max steps / recursion limit; detect repeated calls and stop</li><li>Trim and structure tool outputs</li><li>Plan first, then execute; re-plan only on failure</li><li>Cache tool results within a run</li></ul></div>
+      <div class="card"><h4>🛡️ Safety / policy violations</h4>
+        <p><b>Symptom:</b> forbidden actions, approvals skipped, data from another tenant, off-topic replies.</p>
+        <p><b>Root causes</b></p>
+        <ul><li>Policy only in the prompt, not enforced in code</li><li>Over-privileged tools / credentials</li><li>Indirect prompt injection via retrieved content or tool output</li></ul>
+        <p><b>Fixes 🛠️</b></p>
+        <ul><li>Guardrails in code: pre-tool callbacks that check amounts, scopes, tables</li><li>Least-privilege tools; end-user credentials</li><li>Mandatory HITL for side-effecting actions above a threshold</li><li>Input / output classifiers; red-team set in CI (see topic 6)</li></ul></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>9. The metric-to-fix quadrant</h2>
+    <p>Put retrieval quality on one axis and generation quality on the other. Where your system lands tells you what to work on next.</p>
+    <figure class="diagram">
+      <svg viewBox="0 0 1000 425" role="img" aria-label="Quadrant: retrieval quality bad or good versus generation quality good or bad. Bad retrieval good generation: fix the retriever. Good both: healthy, ship and monitor. Bad both: fix retrieval first. Good retrieval bad generation: fix the generator">
+        <text class="zt" x="40" y="210" text-anchor="middle" transform="rotate(-90 40 210)">Generation quality</text>
+        <text class="el" x="158" y="120" text-anchor="end">good ▲</text>
+        <text class="el" x="158" y="290" text-anchor="end">bad ▼</text>
+
+        <g class="node c-ingest"><rect x="170" y="40" width="380" height="150" rx="8"/><text class="t" x="360" y="74" text-anchor="middle">⚠️ Fix the retriever</text><text class="ts" x="360" y="100" text-anchor="middle">generator is faithful to thin evidence,</text><text class="ts" x="360" y="118" text-anchor="middle">or answers from memory (lucky, not safe)</text><text class="ts" x="360" y="146" text-anchor="middle">🛠️ chunking · hybrid · rerank · query rewrite</text></g>
+        <g class="node c-store"><rect x="570" y="40" width="380" height="150" rx="8"/><text class="t" x="760" y="74" text-anchor="middle">✅ Healthy: ship and monitor</text><text class="ts" x="760" y="100" text-anchor="middle">lock current scores in as CI thresholds</text><text class="ts" x="760" y="118" text-anchor="middle">sample production traces for online eval</text><text class="ts" x="760" y="146" text-anchor="middle">🛠️ watch drift: new docs, new query types</text></g>
+        <g class="node c-sec"><rect x="170" y="210" width="380" height="150" rx="8"/><text class="t" x="360" y="244" text-anchor="middle">❌ Fix retrieval first</text><text class="ts" x="360" y="270" text-anchor="middle">you can't grade an essay written from wrong books</text><text class="ts" x="360" y="288" text-anchor="middle">raise context recall, then re-measure faithfulness</text><text class="ts" x="360" y="316" text-anchor="middle">🛠️ start at the top of Figure 6</text></g>
+        <g class="node c-ai"><rect x="570" y="210" width="380" height="150" rx="8"/><text class="t" x="760" y="244" text-anchor="middle">🧠 Fix the generator</text><text class="ts" x="760" y="270" text-anchor="middle">right books, bad essay: hallucination / off-topic</text><text class="ts" x="760" y="288" text-anchor="middle">faithfulness or relevancy is the low score</text><text class="ts" x="760" y="316" text-anchor="middle">🛠️ grounding prompt · citations · model · temperature</text></g>
+
+        <text class="el" x="360" y="382" text-anchor="middle">bad</text>
+        <text class="el" x="760" y="382" text-anchor="middle">good ►</text>
+        <text class="zt" x="560" y="410" text-anchor="middle">Retrieval quality (context recall · context precision)</text>
+      </svg>
+      <figcaption>Figure 7. Retrieval is measured by context recall and precision (or Recall@k / nDCG); generation by faithfulness and relevancy. Top-left is the sneakiest: scores look fine until the model's memory runs out.</figcaption>
+    </figure>
+  </section>
+
+  <section>
+    <h2>Interview Q&amp;A</h2>
+    <details class="qa"><summary>Faithfulness is high but answer correctness is low — why? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>Faithfulness only checks that the answer's claims are supported by the <i>retrieved</i> context, not that the context is right. If retrieval returned an outdated policy or a distractor chunk, the model can copy it faithfully and still be wrong. Look at context precision and noise sensitivity (was a wrong chunk in the prompt?), context recall (was the right chunk missing?) and data freshness (two versions of the doc indexed). Also check the golden answer itself; stale references produce "wrong" verdicts for correct answers. Fixes: reranker threshold, version / date filters, remove superseded docs.</p></div>
+    </details>
+    <details class="qa"><summary>Precision or recall for a medical assistant? <span class="tag">Scenario</span></summary>
+      <div class="answer"><p>Both, at different stages. Retrieval should be <b>recall-first</b> (F2, Recall@k): missing a contraindication is the worst failure. Generation should be <b>precision-first</b>: every asserted claim must be supported (faithfulness ≥ 0.95), and the system abstains or escalates to a clinician when evidence is weak. Add a safety set of known dangerous questions with 0 tolerated failures, and clinician review of sampled outputs. Accuracy is irrelevant here.</p></div>
+    </details>
+    <details class="qa"><summary>How do you evaluate without ground truth? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><ul><li>Reference-free metrics: faithfulness, response relevancy, context precision without reference (judge relevance of chunks to the question or answer).</li><li>Deterministic checks: citation present and valid, JSON schema, numbers appear in context.</li><li>Pairwise comparison: judge A vs B on the same question; win rate needs no reference.</li><li>User signals: 👍👎, re-asks, escalations.</li><li>Then bootstrap ground truth: have SMEs label the worst and a random sample, and grow a golden set over time. Context recall and factual correctness need it eventually.</li></ul></div>
+    </details>
+    <details class="qa"><summary>How do you trust an LLM judge? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>Calibrate it like any classifier: humans label 100–200 samples, you compute agreement (accuracy, Cohen's κ, or MCC on binary verdicts) and look at the judge's confusion matrix vs humans. Use claim-level or binary rubrics instead of 1–10 scales, temperature 0, a pinned model version, and a different model family from the generator to avoid self-preference. For pairwise, swap positions to cancel position bias and control for length. Re-calibrate when you change judge model or rubric, and keep a small human audit running in production.</p></div>
+    </details>
+    <details class="qa"><summary>How do you evaluate an agent that can take different valid paths? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>Score the outcome first: check the end state (DB row, ticket, file) against the expected state, which is path-independent. For the path, use lenient matching: in-order match (required steps happen in order, extras allowed), any-order or subset match, or an LLM judge with a rubric ("did it verify the order before refunding? did it avoid unnecessary calls?"). Add hard constraints that every valid path must satisfy (approval before refund, no writes to forbidden tables). Report efficiency separately (steps vs reference) and run each task several times for pass^k.</p></div>
+    </details>
+    <details class="qa"><summary>Explain F1 to a non-technical stakeholder. <span class="tag">Basics</span></summary>
+      <div class="answer"><p>"Imagine fishing. Precision is how much of your catch is actually fish rather than old boots. Recall is how many of the lake's fish you caught. You can get perfect precision by catching one fish, or perfect recall by dragging up the whole lake bed. F1 is a single score that's only high when both are high: if either one is bad, F1 is bad. Ours is 0.67: our net is 60% clean and we catch 75% of the fish."</p></div>
+    </details>
+    <details class="qa"><summary>Why is accuracy misleading for retrieval relevance? <span class="tag">Basics</span></summary>
+      <div class="answer"><p>Most candidate chunks are irrelevant, so negatives dominate. In our example 80 of 100 are irrelevant: a model that drops everything scores 80% accuracy with 0 recall, and the LLM gets no evidence at all. Use precision, recall, F1 / Fβ, MCC or the precision–recall curve, which focus on the rare positive class.</p></div>
+    </details>
+    <details class="qa"><summary>Context precision vs context recall — which needs a reference, and which do you fix first? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>Context recall always needs a reference (it checks whether the reference's claims are in the contexts). Context precision has a reference-based variant and a reference-free one that judges chunks against the response. Fix recall first: a reranker can reorder what was retrieved, but can't invent a chunk that was never fetched. Typical order: raise first-stage k and add hybrid search until Recall@50 is high, then rerank to a small k for precision.</p></div>
+    </details>
+    <details class="qa"><summary>MRR vs nDCG — when do you use each? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>MRR only looks at the first relevant result: right when one good hit is enough (FAQ lookup, navigational search). nDCG rewards all relevant results by position and supports graded relevance (perfect / partial / tangential): right when the answer needs several chunks or when results are shown as a list. In the worked example both systems had P@5 = 0.6 but nDCG@5 was 0.57 vs 0.83.</p></div>
+    </details>
+    <details class="qa"><summary>How big should the golden dataset be? <span class="tag">Scenario</span></summary>
+      <div class="answer"><p>Start with 50–100 hand-curated rows to iterate, then 200–500+ for a regression gate, with 30–50+ per important slice. The reason is statistics: at an 80% pass rate, 100 questions give roughly ±8 points of 95% uncertainty, 400 give ±4. Composition matters more than size: real queries, edge cases, multi-hop, and ~10–15% unanswerable questions. Version it, and add every fixed production failure.</p></div>
+    </details>
+    <details class="qa"><summary>Answer relevancy is high but users are unhappy. What's going on? <span class="tag">Scenario</span></summary>
+      <div class="answer"><p>Relevancy says the answer is <i>on topic</i>, not that it's correct, complete, current or useful. Check factual correctness vs reference, context recall (incomplete answers), freshness of docs, latency (slow answers feel bad), and tone / length. Read the 👎 traces: cluster them by reason. Often the gap is a slice (one product, one language) the golden set doesn't cover, so add those queries.</p></div>
+    </details>
+    <details class="qa"><summary>RAGAS scores dropped 8 points after a deploy. How do you investigate? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><ol><li>Confirm it's real: same dataset version, same judge model and prompt? Is 8 points outside the noise band for n?</li><li>See which metric dropped: retrieval (recall / precision) or generation (faithfulness / relevancy). That names the component.</li><li>Diff the deploy: prompt, model version, chunking, embedding model, index rebuild, reranker, k.</li><li>Look at per-sample deltas, sorted by largest drop; cluster by slice.</li><li>Reproduce with the old and new config side by side; revert or fix; add the failing samples to the golden set.</li></ol></div>
+    </details>
+    <details class="qa"><summary>ROC-AUC vs precision–recall AUC for evaluating a reranker? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>Relevant chunks are rare, so ROC-AUC looks flattering: its FPR denominator is the huge negative set, so many false positives barely move it. The precision–recall curve (average precision) focuses on the positives and shows the real cost of each false positive in a small prompt. For rankers, rank metrics (nDCG@k, MRR) at the k you actually use are usually even more relevant than either AUC.</p></div>
+    </details>
+    <details class="qa"><summary>How do you evaluate RAG in production, where there's no answer key? <span class="tag">Scenario</span></summary>
+      <div class="answer"><p>Trace every request (query, chunk ids, prompt, answer, latency, tokens). Run async reference-free judges (faithfulness, relevancy, context precision without reference) on a 1–10% sample, plus deterministic checks on all traffic. Collect 👍👎 and implicit signals (re-asks, escalations, citation clicks). Dashboard per slice with alerts on drops and drift; send low scores to a human review queue whose labels feed the golden set. See topic 6 for tracing tools.</p></div>
+    </details>
+    <details class="qa"><summary>Your agent loops and burns 30 steps on simple tasks. How do you measure and fix it? <span class="tag">Scenario</span></summary>
+      <div class="answer"><p>Measure: steps per task vs reference, repeated identical tool calls, hits on the step limit, cost per successful task, all per task type. Fix: enforce a max-steps / recursion limit and loop detection, make tool outputs short and structured, return actionable errors, add a plan-then-execute pattern, cache tool results within a run, and add few-shot examples of efficient trajectories. Re-run and confirm task success didn't drop while steps fell.</p></div>
+    </details>
+    <details class="qa"><summary>How do you set thresholds for a CI eval gate? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>Start from the current baseline on a versioned golden set, not from a round number. Gate on relative regression (e.g. no metric drops more than 2–3 points, paired on the same questions) plus a few absolute floors for safety-critical metrics (faithfulness ≥ 0.90, 0 policy violations). Size the dataset so the threshold is above the noise band. Gate per slice for critical slices. Review thresholds when the dataset grows.</p></div>
+    </details>
+    <details class="qa"><summary>What does noise sensitivity tell you that faithfulness doesn't? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>Faithfulness asks "is each claim supported by some retrieved chunk?" A claim copied from an irrelevant chunk passes. Noise sensitivity asks "how many claims are <i>wrong</i> (vs the reference) and came from the retrieved chunks?" (in relevant or irrelevant mode). High noise sensitivity means distractors in the prompt are misleading the model: tighten the reranker threshold, filter by entity, reduce k, or use a more robust model. Lower is better.</p></div>
+    </details>
+    <details class="qa"><summary>How do you score tool-call accuracy when arguments can be phrased differently? <span class="tag">Deep-dive</span></summary>
+      <div class="answer"><p>Normalise first: canonical dates, ids, units, case. Use exact match for structured args (ids, enums, amounts) and semantic or LLM-judge match for free-text args (search queries, messages). Compare tool names strictly. Decide whether order matters per task. Score name accuracy and argument accuracy separately so you know whether it's a selection problem (descriptions) or an argument problem (schemas, examples).</p></div>
+    </details>
+    <details class="qa"><summary>How do you evaluate multi-agent handoffs? <span class="tag senior">Architect</span></summary>
+      <div class="answer"><p>Treat routing as classification: label the correct sub-agent per test query and compute a confusion matrix, precision and recall per agent (which agent wrongly steals traffic, which misses it). Then judge the handoff payload: did it carry the facts the next agent needed, so it didn't re-ask the user? Count bounce-backs and handoff loops. Finally evaluate end-to-end task success, because good local routing can still fail globally.</p></div>
+    </details>
+    <details class="qa"><summary>Evaluation itself is getting expensive. How do you keep it cheap? <span class="tag">Scenario</span></summary>
+      <div class="answer"><ul><li>Deterministic checks and chunk-id retrieval metrics wherever possible (free).</li><li>Cache judge results by (sample hash, judge version); only re-judge changed samples.</li><li>Stratified subset in PR CI, full set nightly.</li><li>Cheaper judge for screening, strong judge only for borderline cases.</li><li>Sample 1–10% of production traffic for online judges.</li></ul></div>
+    </details>
+  </section>
+
+  <section>
+    <h2>Last-minute cheat sheet</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Metric</th><th>Formula / method</th><th>Worked number (this page)</th><th>Monitor this when…</th></tr></thead>
+      <tbody>
+        <tr><td>Accuracy</td><td><code>(TP + TN) / total</code></td><td>0.85</td><td>Classes balanced. Almost never for retrieval.</td></tr>
+        <tr><td>Precision (PPV)</td><td><code>TP / (TP + FP)</code></td><td>15/25 = 0.60</td><td>A wrong positive is costly (what goes in the prompt, what gets asserted).</td></tr>
+        <tr><td>Recall (TPR)</td><td><code>TP / (TP + FN)</code></td><td>15/20 = 0.75</td><td>A miss is costly (medical, compliance, first-stage retrieval).</td></tr>
+        <tr><td>Specificity (TNR)</td><td><code>TN / (TN + FP)</code></td><td>70/80 = 0.875</td><td>False alarms annoy users (guardrails blocking good questions).</td></tr>
+        <tr><td>FPR / FNR</td><td><code>FP / (FP + TN)</code> · <code>FN / (FN + TP)</code></td><td>0.125 · 0.25</td><td>Explaining error rates in plain words.</td></tr>
+        <tr><td>F1</td><td><code>2PR / (P + R)</code></td><td>0.667</td><td>One balanced number.</td></tr>
+        <tr><td>Fβ</td><td><code>(1 + β²)PR / (β²P + R)</code></td><td>F2 0.714 · F0.5 0.625</td><td>F2: don't miss. F0.5: don't be wrong.</td></tr>
+        <tr><td>MCC</td><td>uses all four cells</td><td>0.577</td><td>Judge vs human agreement on imbalanced labels.</td></tr>
+        <tr><td>Precision@k / Recall@k</td><td><code>rel in top k / k</code> · <code>rel in top k / all rel</code></td><td>0.60 · 0.75</td><td>Prompt-budget noise · first-stage coverage.</td></tr>
+        <tr><td>Hit Rate@k</td><td>any relevant in top k</td><td>1</td><td>One good chunk suffices (FAQ, spec lookup).</td></tr>
+        <tr><td>MRR</td><td>mean of <code>1 / rank_first_relevant</code></td><td>0.50 (3 queries)</td><td>Users / LLM rely on the top hit.</td></tr>
+        <tr><td>AP / MAP</td><td><code>(1/R) Σ P@k · rel_k</code></td><td>A 0.40 · B 0.75</td><td>Several relevant chunks needed.</td></tr>
+        <tr><td>nDCG@k</td><td><code>DCG / IDCG</code>, <code>DCG = Σ rel / log2(i + 1)</code></td><td>A 0.57 · B 0.83</td><td>Graded relevance, ranked lists shown to users.</td></tr>
+        <tr><td>Faithfulness</td><td>supported answer claims / all answer claims</td><td>3/3 = 1.0 (but wrong!)</td><td>Always. Hallucination guard.</td></tr>
+        <tr><td>Response Relevancy</td><td>mean cos(question, questions generated from answer)</td><td>0.85</td><td>Answers dodge, pad or drift.</td></tr>
+        <tr><td>Context Precision</td><td><code>Σ (P@k · v_k) / relevant in top K</code></td><td>[✅❌✅] 0.83</td><td>Prompts are noisy, reranker tuning.</td></tr>
+        <tr><td>Context Recall</td><td>reference claims found in contexts / all reference claims</td><td>3/4 = 0.75</td><td>Missing-evidence failures. Needs reference.</td></tr>
+        <tr><td>Context Entity Recall</td><td>shared entities / reference entities</td><td>3/4 = 0.75</td><td>Entity-heavy domains (finance, legal, catalogue).</td></tr>
+        <tr><td>Noise Sensitivity</td><td>wrong claims from retrieved chunks / all claims (lower better)</td><td>1/3 = 0.33</td><td>Distractor chunks mislead the model.</td></tr>
+        <tr><td>Factual Correctness</td><td>claim-level P / R / F1 vs reference</td><td>F1 0.57</td><td>End-to-end correctness in CI.</td></tr>
+        <tr><td>Answer Correctness</td><td><code>0.75 · factual F1 + 0.25 · semantic sim</code></td><td>0.65</td><td>Legacy composite; know the name.</td></tr>
+        <tr><td>Semantic Similarity</td><td>cos(embed(answer), embed(reference))</td><td>0.88</td><td>Cheap smoke signal only.</td></tr>
+        <tr><td>Agent task success</td><td>end state matches goal</td><td>—</td><td>Always, per task type; with pass^k.</td></tr>
+        <tr><td>Tool-call accuracy</td><td>tool name + args (+ order) vs reference</td><td>—</td><td>Wrong tools / bad args.</td></tr>
+        <tr><td>Trajectory match</td><td>exact · in-order · any-order · judge</td><td>—</td><td>Path quality; use lenient modes.</td></tr>
+        <tr><td>System</td><td>p50/p95 latency, TTFT, $ / successful task</td><td>—</td><td>Every release; alert on regressions.</td></tr>
+      </tbody>
+    </table></div>
+    <ul>
+      <li>🔍 <b>Debug order:</b> context recall → context precision → faithfulness → answer relevancy → data / labels.</li>
+      <li>🧠 <b>Faithful ≠ correct.</b> Pair faithfulness with factual correctness.</li>
+      <li>🎯 <b>Wrong worse than missing?</b> Precision / faithfulness first, abstain. Else recall first.</li>
+      <li>⚠️ <b>Accuracy lies</b> on imbalanced data (do-nothing model = 0.80 here).</li>
+      <li>📏 <b>Noise band:</b> n = 100 at p = 0.8 → ±8 points; n = 400 → ±4.</li>
+      <li>🛠️ <b>Judges:</b> calibrate on 100–200 human labels, κ ≳ 0.6, pinned model, temperature 0, different family from the generator.</li>
+      <li>🤖 <b>Agents:</b> outcome (end state) + path (tools, args, steps, policy) + reliability (pass^k) + cost per successful task.</li>
+      <li>📚 <b>RAGAS fields:</b> <code>user_input</code>, <code>retrieved_contexts</code>, <code>response</code>, <code>reference</code>; reference-free = faithfulness, relevancy, context precision w/o reference.</li>
+    </ul>
+  </section>
+</main>
+</div>
+<script src="assets/glossary.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>
