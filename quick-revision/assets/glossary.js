@@ -396,4 +396,26 @@ window.QR_GLOSSARY = {
   // ---------- Added with topic 12 ----------
   "CDC": ["Change Data Capture", "Streaming every insert, update and delete from a database as it happens."],
   "SHA": ["Secure Hash Algorithm", "Family of hash functions (e.g. SHA-256) used to fingerprint text."],
+
+  // ---------- Added with topics 13-14 (Python & SQL) ----------
+  "OOP": ["Object-Oriented Programming", "Organising code as objects that bundle data and behaviour."],
+  "MRO": ["Method Resolution Order", "The order Python searches classes for an attribute; computed by C3 linearization."],
+  "LEGB": ["Local, Enclosing, Global, Built-in", "The order Python searches scopes when looking up a name."],
+  "SOLID": ["Single responsibility, Open/closed, Liskov, Interface segregation, Dependency inversion", "Five object-oriented design principles."],
+  "PVM": ["Python Virtual Machine", "CPython's bytecode interpreter loop."],
+  "EAFP": ["Easier to Ask Forgiveness than Permission", "Python style: try the operation and handle the exception."],
+  "LBYL": ["Look Before You Leap", "Style that checks conditions before acting."],
+  "JIT": ["Just-In-Time compilation", "Compiling code to machine code while the program runs (e.g. PyPy, Numba)."],
+  "JVM": ["Java Virtual Machine", "Runtime that executes Java bytecode; Jython runs Python on it."],
+  "SIMD": ["Single Instruction, Multiple Data", "CPU instructions that apply one operation to many numbers at once."],
+  "NaN": ["Not a Number", "Floating-point marker for a missing or undefined value; NaN != NaN."],
+  "TPU": ["Tensor Processing Unit", "Google's accelerator chip for neural-network maths."],
+  "XLA": ["Accelerated Linear Algebra", "Compiler for tensor programs used by JAX, TensorFlow and PyTorch/XLA."],
+  "REPL": ["Read-Eval-Print Loop", "Interactive prompt that runs code line by line."],
+  "CTE": ["Common Table Expression", "A named temporary result defined with WITH in SQL."],
+  "ACID": ["Atomicity, Consistency, Isolation, Durability", "Guarantees of a reliable database transaction."],
+  "OLTP": ["Online Transaction Processing", "Workloads with many small reads and writes (apps, orders)."],
+  "OLAP": ["Online Analytical Processing", "Workloads with large scans and aggregations (warehouses, BI)."],
+  "DDL": ["Data Definition Language", "SQL that defines structure: CREATE, ALTER, DROP."],
+  "DML": ["Data Manipulation Language", "SQL that changes data: INSERT, UPDATE, DELETE."],
 };

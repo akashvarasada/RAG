@@ -1,0 +1,1155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>13. Python Fundamentals: Core, Internals &amp; OOP — Quick Revision</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-title="13. Python Fundamentals: Core, Internals & OOP">
+<div class="layout">
+<aside class="sidebar"></aside>
+<main>
+  <h1>Python Fundamentals: Core, Internals &amp; OOP</h1>
+  <p class="subtitle">Everything a senior data scientist or AI engineer gets asked about core Python, in roadmap order: how CPython runs code, what list, tuple, dict and set look like in memory, functions, generators, decorators, OOP and design patterns, errors, the GIL and concurrency, optimization, packaging, Pydantic, PEP 8 and pytest. Short words, lots of pictures.</p>
+
+  <div class="tldr">
+    <h3>TL;DR — 60-second recap</h3>
+    <ul>
+      <li><b>Variables are labels, not boxes.</b> <code>b = a</code> sticks a second label on the same object. <code>==</code> compares values, <code>is</code> compares identity.</li>
+      <li><b>list</b> = dynamic array of pointers with spare room (append O(1) amortized, insert at front O(n)). <b>tuple</b> = fixed array, no spare room, hashable. <b>dict/set</b> = hash tables (lookup O(1) average).</li>
+      <li><b>Mutable</b> (list, dict, set) can change in place. <b>Immutable</b> (int, str, tuple, frozenset) cannot; "changing" them makes a new object.</li>
+      <li><b>Shallow copy</b> copies the outer box only; <b>deep copy</b> copies everything inside too.</li>
+      <li><b>Generators</b> produce one item at a time (tiny memory). <b>Decorators</b> wrap a function to add behaviour. <b>Closures</b> remember variables from the outer function.</li>
+      <li><b>OOP:</b> instance method gets <code>self</code>, class method gets <code>cls</code>, static method gets nothing. Multiple inheritance follows the <b>MRO</b>.</li>
+      <li><b>GIL:</b> in CPython only one thread runs Python bytecode at a time. Threads for I/O, processes for CPU, asyncio for lots of concurrent I/O.</li>
+      <li><b>Errors:</b> <code>try → except</code> on error, <code>else</code> when no error, <code>finally</code> always.</li>
+    </ul>
+  </div>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>1. How Python actually runs (CPython)</h2>
+    <div class="callout tip"><span class="label">Analogy</span>
+      <p><b>Python the language</b> is a <b>recipe book</b>: it says what dishes should taste like. <b>CPython</b> is the <b>kitchen</b> that actually cooks them, built in C. Other kitchens follow the same recipes differently: <b>PyPy</b> (fast, JIT), <b>Jython</b> (on the JVM), <b>MicroPython</b> (microcontrollers). When people say "Python", they almost always mean CPython.</p></div>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 1000 190" role="img" aria-label="your_code.py is compiled into bytecode, cached as a .pyc file, then executed by the Python Virtual Machine loop, which produces the result. The compiler and the virtual machine together are CPython, written in C.">
+        <defs><marker id="arrow-run" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+        <rect class="zone" x="200" y="30" width="590" height="130" rx="10"/>
+        <text class="zt" x="210" y="22">CPython = compiler + virtual machine, written in C</text>
+        <g class="node c-user"><rect x="10" y="55" width="160" height="80" rx="8"/><text class="t" x="90" y="88" text-anchor="middle">📝 your_code.py</text><text class="ts" x="90" y="108" text-anchor="middle">plain text source</text></g>
+        <g class="node c-serve"><rect x="220" y="55" width="160" height="80" rx="8"/><text class="t" x="300" y="88" text-anchor="middle">⚙️ Compiler</text><text class="ts" x="300" y="108" text-anchor="middle">tokens → AST → bytecode</text></g>
+        <g class="node c-ingest"><rect x="415" y="55" width="160" height="80" rx="8"/><text class="t" x="495" y="88" text-anchor="middle">📦 Bytecode</text><text class="ts" x="495" y="108" text-anchor="middle">cached in __pycache__/*.pyc</text></g>
+        <g class="node c-ai"><rect x="610" y="55" width="165" height="80" rx="8"/><text class="t" x="692" y="84" text-anchor="middle">🔁 PVM eval loop</text><text class="ts" x="692" y="103" text-anchor="middle">runs one instruction</text><text class="ts" x="692" y="118" text-anchor="middle">at a time · GIL lives here</text></g>
+        <g class="node c-store"><rect x="830" y="55" width="160" height="80" rx="8"/><text class="t" x="910" y="88" text-anchor="middle">▶️ Result</text><text class="ts" x="910" y="108" text-anchor="middle">output, files, API calls</text></g>
+        <path class="edge" d="M170 95 L220 95" marker-end="url(#arrow-run)"/>
+        <path class="edge" d="M380 95 L415 95" marker-end="url(#arrow-run)"/>
+        <path class="edge" d="M575 95 L610 95" marker-end="url(#arrow-run)"/>
+        <path class="edge" d="M775 95 L830 95" marker-end="url(#arrow-run)"/>
+      </svg>
+      <figcaption>Figure 1. Python is compiled <i>and</i> interpreted: compiled to bytecode first, then the bytecode is interpreted by the PVM.</figcaption>
+    </figure>
+
+<pre><code class="language-python">import dis
+def add(a, b):
+    return a + b
+dis.dis(add)
+# LOAD_FAST_LOAD_FAST  (a, b)
+# BINARY_OP            0 (+)
+# RETURN_VALUE          ← these are the "recipe steps" the PVM executes</code></pre>
+
+    <div class="table-wrap"><table>
+      <thead><tr><th></th><th>Python (language spec)</th><th>CPython</th><th>PyPy</th></tr></thead>
+      <tbody>
+        <tr><td><b>What it is</b></td><td>Rules: syntax and behaviour</td><td>Reference implementation in C</td><td>Implementation in RPython with a JIT</td></tr>
+        <tr><td><b>Speed</b></td><td>n/a</td><td>Baseline</td><td>Often 4–10× faster on pure Python loops</td></tr>
+        <tr><td><b>GIL</b></td><td>Not required by the spec</td><td>Yes (optional free-threaded build since 3.13)</td><td>Yes</td></tr>
+        <tr><td><b>C extensions</b> (NumPy etc.)</td><td>n/a</td><td>Native support</td><td>Partial / slower</td></tr>
+      </tbody>
+    </table></div>
+
+    <div class="callout say"><span class="label">Say this</span>
+      <p>"Python is a language spec; CPython is the C implementation most of us run. It compiles source to bytecode and runs it on a stack-based virtual machine. CPython manages memory with reference counting, and because those counts aren't thread-safe, it uses the GIL so only one thread executes bytecode at a time."</p></div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>2. Names, objects, identity: mutable vs immutable</h2>
+    <div class="callout tip"><span class="label">Analogy</span>
+      <p>A variable is a <b>sticky label</b>, not a box. <code>a = [1, 2, 3]</code> puts the label <code>a</code> on a list object. <code>b = a</code> puts a second label on the <i>same</i> object. Every object has an <b>id</b> (where it lives), a <b>type</b>, and a <b>value</b>.</p></div>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 1000 220" role="img" aria-label="Labels a and b both point to the same list object. Label c points to a different list object with the same values.">
+        <defs><marker id="arrow-nm" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+        <g class="node c-user"><rect x="40" y="25" width="90" height="40" rx="8"/><text class="t" x="85" y="50" text-anchor="middle">a</text></g>
+        <g class="node c-user"><rect x="40" y="85" width="90" height="40" rx="8"/><text class="t" x="85" y="110" text-anchor="middle">b</text></g>
+        <g class="node c-user"><rect x="40" y="160" width="90" height="40" rx="8"/><text class="t" x="85" y="185" text-anchor="middle">c</text></g>
+        <g class="node c-store"><rect x="300" y="40" width="260" height="70" rx="8"/><text class="t" x="430" y="70" text-anchor="middle">list object · id 1400</text><text class="ts" x="430" y="92" text-anchor="middle">[1, 2, 3]</text></g>
+        <g class="node c-ingest"><rect x="300" y="145" width="260" height="62" rx="8"/><text class="t" x="430" y="172" text-anchor="middle">list object · id 1488</text><text class="ts" x="430" y="192" text-anchor="middle">[1, 2, 3]</text></g>
+        <path class="edge" d="M130 45 L300 65" marker-end="url(#arrow-nm)"/>
+        <path class="edge" d="M130 105 L300 85" marker-end="url(#arrow-nm)"/>
+        <path class="edge" d="M130 180 L300 178" marker-end="url(#arrow-nm)"/>
+        <g class="node c-obs"><rect x="620" y="30" width="360" height="175" rx="8"/>
+          <text class="t" x="640" y="60">a is b   → True   (same object)</text>
+          <text class="t" x="640" y="90">a == c   → True   (same value)</text>
+          <text class="t" x="640" y="120">a is c   → False  (different objects)</text>
+          <text class="t" x="640" y="150">b.append(4) → a sees it too</text>
+          <text class="ts" x="640" y="180">use "is" only for None / singletons</text></g>
+      </svg>
+      <figcaption>Figure 2. <code>b = a</code> never copies. It only adds a label.</figcaption>
+    </figure>
+
+    <div class="grid">
+      <div class="card"><h4>🔒 Immutable</h4><p><code>int</code>, <code>float</code>, <code>bool</code>, <code>str</code>, <code>tuple</code>, <code>frozenset</code>, <code>bytes</code>, <code>None</code></p><p>"Changing" creates a <b>new object</b>. Safe to share, can be dict keys.</p></div>
+      <div class="card"><h4>✏️ Mutable</h4><p><code>list</code>, <code>dict</code>, <code>set</code>, <code>bytearray</code>, most custom objects</p><p>Changed <b>in place</b>, same id. Every label sees the change.</p></div>
+    </div>
+
+<pre><code class="language-python">s = "hi";  print(id(s)); s += "!"; print(id(s))    # different ids → new str object
+L = [1];   print(id(L)); L += [2];  print(id(L))    # same id → changed in place
+
+# Trap: an immutable tuple can hold a mutable list
+t = ([1],)
+t[0].append(2)        # works → ([1, 2],)
+t[0] += [3]           # TypeError... AND the list is already ([1, 2, 3],)!
+
+# Integer cache: CPython pre-creates ints -5..256
+a = 256; b = 256; a is b    # True
+a = 257; b = 257; a is b    # may be False → never use "is" for numbers</code></pre>
+
+    <div class="callout warn"><span class="label">Gotcha</span><p>Immutability is <b>shallow</b>. A tuple can't swap its items, but a list <i>inside</i> it can still change. That tuple is then <b>unhashable</b>: <code>hash(([1],))</code> raises <code>TypeError</code>.</p></div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>3. list internals: dynamic array</h2>
+    <div class="callout tip"><span class="label">Analogy</span>
+      <p>A list is a <b>row of reserved cinema seats</b>. You book 4 seats for 3 friends so the next one can sit right away. When the row is full, you move the whole group to a bigger row. Moving is slow, but it happens rarely, so on average each new friend is fast.</p></div>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 1000 260" role="img" aria-label="A list header stores length 3 and capacity 4, and points to a contiguous array of 4 pointer slots. Three slots point to objects (int 10, str hi, float 3.5) and one slot is free.">
+        <defs><marker id="arrow-ls" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+        <g class="node c-serve"><rect x="15" y="45" width="210" height="110" rx="8"/><text class="t" x="120" y="72" text-anchor="middle">list header</text><text class="ts" x="120" y="95" text-anchor="middle">ob_size = 3  (len)</text><text class="ts" x="120" y="115" text-anchor="middle">allocated = 4  (capacity)</text><text class="ts" x="120" y="135" text-anchor="middle">ob_item → pointer array</text></g>
+        <text class="zt" x="290" y="50">pointer array · contiguous · 8 bytes each</text>
+        <g class="node c-serve"><rect x="290" y="70" width="80" height="50" rx="6"/><text class="t" x="330" y="100" text-anchor="middle">[0] ptr</text></g>
+        <g class="node c-serve"><rect x="375" y="70" width="80" height="50" rx="6"/><text class="t" x="415" y="100" text-anchor="middle">[1] ptr</text></g>
+        <g class="node c-serve"><rect x="460" y="70" width="80" height="50" rx="6"/><text class="t" x="500" y="100" text-anchor="middle">[2] ptr</text></g>
+        <g class="node c-user"><rect x="545" y="70" width="80" height="50" rx="6"/><text class="t" x="585" y="100" text-anchor="middle">free</text></g>
+        <g class="node c-store"><rect x="290" y="185" width="80" height="50" rx="6"/><text class="t" x="330" y="207" text-anchor="middle">int</text><text class="ts" x="330" y="225" text-anchor="middle">10</text></g>
+        <g class="node c-store"><rect x="375" y="185" width="80" height="50" rx="6"/><text class="t" x="415" y="207" text-anchor="middle">str</text><text class="ts" x="415" y="225" text-anchor="middle">'hi'</text></g>
+        <g class="node c-store"><rect x="460" y="185" width="80" height="50" rx="6"/><text class="t" x="500" y="207" text-anchor="middle">float</text><text class="ts" x="500" y="225" text-anchor="middle">3.5</text></g>
+        <path class="edge" d="M225 95 L290 95" marker-end="url(#arrow-ls)"/>
+        <path class="edge" d="M330 120 L330 185" marker-end="url(#arrow-ls)"/>
+        <path class="edge" d="M415 120 L415 185" marker-end="url(#arrow-ls)"/>
+        <path class="edge" d="M500 120 L500 185" marker-end="url(#arrow-ls)"/>
+        <g class="node c-obs"><rect x="660" y="40" width="325" height="195" rx="8"/>
+          <text class="t" x="675" y="70">list[i] → jump to slot i: O(1)</text>
+          <text class="t" x="675" y="102">append → fill a free slot: O(1)</text>
+          <text class="t" x="675" y="134">full → grow ~12.5%, copy pointers</text>
+          <text class="ts" x="675" y="152">rare, so append is "amortized" O(1)</text>
+          <text class="t" x="675" y="184">insert(0, x) → shift all right: O(n)</text>
+          <text class="t" x="675" y="216">x in list → check one by one: O(n)</text></g>
+      </svg>
+      <figcaption>Figure 3. A list stores <b>pointers</b>, not the values themselves. That's why one list can hold mixed types.</figcaption>
+    </figure>
+
+<pre><code class="language-python">import sys
+L = []
+for i in range(10):
+    print(len(L), sys.getsizeof(L)); L.append(i)
+# len 0 → 56 bytes,  len 1-4 → 88 (capacity 4),  len 5-8 → 120 (capacity 8),  len 9 → 184 (capacity 16)
+# the size jumps only when the spare seats run out → over-allocation</code></pre>
+
+    <div class="table-wrap"><table>
+      <thead><tr><th>Operation</th><th>Cost</th><th>Why</th></tr></thead>
+      <tbody>
+        <tr><td><code>L[i]</code>, <code>L[i] = x</code>, <code>len(L)</code></td><td>O(1)</td><td>Address = start + i × 8</td></tr>
+        <tr><td><code>L.append(x)</code>, <code>L.pop()</code></td><td>O(1) amortized</td><td>Uses spare slot at the end</td></tr>
+        <tr><td><code>L.insert(0, x)</code>, <code>L.pop(0)</code></td><td>O(n)</td><td>Every pointer shifts one place</td></tr>
+        <tr><td><code>x in L</code>, <code>L.index(x)</code>, <code>L.remove(x)</code></td><td>O(n)</td><td>Linear scan</td></tr>
+        <tr><td><code>L[a:b]</code></td><td>O(k)</td><td>Copies k pointers into a new list</td></tr>
+        <tr><td><code>L.sort()</code></td><td>O(n log n)</td><td>Timsort; O(n) if already sorted</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>Timsort and stability</h3>
+    <p>Python's sort finds already-sorted <b>runs</b> in the data and merges them (a hybrid of merge sort and insertion sort). It is <b>stable</b>: items that compare equal keep their original order. So you can sort by several keys in passes.</p>
+<pre><code class="language-python">people = [("Ann", "B"), ("Bob", "A"), ("Cid", "B"), ("Dee", "A")]
+sorted(people, key=lambda p: p[1])
+# [('Bob','A'), ('Dee','A'), ('Ann','B'), ('Cid','B')]  ← Bob still before Dee, Ann before Cid
+
+L.sort()          # in place, returns None
+new = sorted(L)   # returns a new list, works on any iterable</code></pre>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Need fast adds and removes at <b>both ends</b> (queue)? Use <code>collections.deque</code>: O(1) <code>appendleft</code>/<code>popleft</code>. <code>list.pop(0)</code> in a loop is O(n²).</p></div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>4. tuple internals: fixed array</h2>
+    <div class="callout tip"><span class="label">Analogy</span><p>A tuple is a <b>printed form</b>: the fields are fixed when it's made. No spare space, no edits, so it's smaller, a little faster to create, and safe to use as a dict key.</p></div>
+
+    <div class="grid">
+      <div class="card"><h4>📏 Exact size</h4><p>Items stored inline in the object, <b>no over-allocation</b>. <code>getsizeof((1,2,3))</code> = 64 vs list 88.</p></div>
+      <div class="card"><h4>⚡ Faster to create</h4><p>Constant tuples are built once at compile time (constant folding). CPython also reuses freed small tuples.</p></div>
+      <div class="card"><h4>#️⃣ Hashable</h4><p>If every item is hashable, the tuple is too → can be a dict key or set member: <code>{(lat, lon): "city"}</code>.</p></div>
+      <div class="card"><h4>📜 Meaning</h4><p>list = many items of the same kind. tuple = one record with fixed positions (<code>(name, age)</code>).</p></div>
+    </div>
+
+<pre><code class="language-python"># packing and unpacking
+point = 3, 4                 # packing (the comma makes the tuple, not the brackets)
+x, y = point                 # unpacking
+a, b = b, a                  # swap: right side packed into a tuple, then unpacked
+first, *rest = [1, 2, 3, 4]  # first=1, rest=[2, 3, 4]
+single = (5,)                # one-item tuple needs the comma; (5) is just 5
+
+# namedtuple: a tuple with field names, same memory as a tuple
+from collections import namedtuple
+Point = namedtuple("Point", "x y")
+p = Point(3, 4);  p.x, p[0]    # 3, 3
+p._replace(x=10)               # returns a new Point (immutable)</code></pre>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>5. dict and set internals: hash tables</h2>
+    <div class="callout tip"><span class="label">Analogy</span>
+      <p>A hash table is a wall of <b>numbered lockers</b>. To store "apple", you run it through a formula (<code>hash()</code>) that tells you the locker number. To find it again, run the same formula and go straight there. No searching, so lookup is O(1) on average.</p></div>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 1000 280" role="img" aria-label="The key apple goes through hash(), then is masked with table size minus one to give slot 3. Slot 3 holds apple. grape also mapped to slot 3, collided, and was probed to another free slot.">
+        <defs><marker id="arrow-hs" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+        <g class="node c-user"><rect x="15" y="95" width="130" height="60" rx="8"/><text class="t" x="80" y="122" text-anchor="middle">key</text><text class="ts" x="80" y="141" text-anchor="middle">'apple'</text></g>
+        <g class="node c-ai"><rect x="185" y="95" width="175" height="60" rx="8"/><text class="t" x="272" y="122" text-anchor="middle">hash('apple')</text><text class="ts" x="272" y="141" text-anchor="middle">→ 8723940112… (big int)</text></g>
+        <g class="node c-serve"><rect x="400" y="95" width="170" height="60" rx="8"/><text class="t" x="485" y="122" text-anchor="middle">&amp; (size − 1)</text><text class="ts" x="485" y="141" text-anchor="middle">→ slot 3 of 8</text></g>
+        <path class="edge" d="M145 125 L185 125" marker-end="url(#arrow-hs)"/>
+        <path class="edge" d="M360 125 L400 125" marker-end="url(#arrow-hs)"/>
+        <path class="edge" d="M570 125 L640 124" marker-end="url(#arrow-hs)"/>
+        <g class="node c-user"><rect x="640" y="20" width="330" height="27" rx="4"/><text class="ts" x="655" y="38">0 │ empty</text></g>
+        <g class="node c-store"><rect x="640" y="50" width="330" height="27" rx="4"/><text class="ts" x="655" y="68">1 │ 'fig' → 7</text></g>
+        <g class="node c-user"><rect x="640" y="80" width="330" height="27" rx="4"/><text class="ts" x="655" y="98">2 │ empty</text></g>
+        <g class="node c-store"><rect x="640" y="110" width="330" height="27" rx="4"/><text class="t" x="655" y="129">3 │ 'apple' → 5   ✅ found</text></g>
+        <g class="node c-user"><rect x="640" y="140" width="330" height="27" rx="4"/><text class="ts" x="655" y="158">4 │ empty</text></g>
+        <g class="node c-ingest"><rect x="640" y="170" width="330" height="27" rx="4"/><text class="ts" x="655" y="188">5 │ 'grape' → 2   (wanted 3, collided, probed)</text></g>
+        <g class="node c-user"><rect x="640" y="200" width="330" height="27" rx="4"/><text class="ts" x="655" y="218">6 │ empty</text></g>
+        <g class="node c-store"><rect x="640" y="230" width="330" height="27" rx="4"/><text class="ts" x="655" y="248">7 │ 'kiwi' → 2</text></g>
+        <path class="edge dash" d="M975 123 C 995 140, 995 170, 975 183" marker-end="url(#arrow-hs)"/>
+        <text class="el" x="400" y="200">Collision → <tspan font-weight="700">open addressing</tspan>: try another slot</text>
+        <text class="el" x="400" y="218">(CPython uses a pseudo-random probe sequence)</text>
+        <text class="el" x="400" y="244">Table ~2/3 full → grow and re-hash everything</text>
+      </svg>
+      <figcaption>Figure 4. Key → hash → slot. Collisions are handled by probing other slots (open addressing), not by linked lists.</figcaption>
+    </figure>
+
+    <h3>Modern dict layout (3.6+): compact and ordered</h3>
+    <div class="flow">indices:  [ -, 1, -, 0, -, 2, -, - ]        ← small sparse table of positions
+entries:  [ (hash,'apple',5), (hash,'fig',7), (hash,'grape',2) ]   ← dense, in insertion order
+
+→ uses ~20–25% less memory, iteration is fast, and insertion order is kept (guaranteed since 3.7)</div>
+
+    <div class="table-wrap"><table>
+      <thead><tr><th>Concept</th><th>One-line answer</th></tr></thead>
+      <tbody>
+        <tr><td><b>Why keys must be hashable</b></td><td>The slot is computed from the hash. If the key changed, its hash would change and you'd look in the wrong locker forever.</td></tr>
+        <tr><td><b>Values</b></td><td>Can be anything, mutable included. Only <b>keys</b> are hashed.</td></tr>
+        <tr><td><b>Hash rule</b></td><td><code>a == b</code> ⇒ <code>hash(a) == hash(b)</code>. So <code>1</code>, <code>1.0</code>, <code>True</code> are the same key: <code>{1:'a', True:'b', 1.0:'c'}</code> → <code>{1: 'c'}</code>.</td></tr>
+        <tr><td><b>Collision</b></td><td>Two keys land on the same slot. CPython probes other slots (open addressing).</td></tr>
+        <tr><td><b>Load factor / resize</b></td><td>dict grows when ~2/3 full (set ~60%). Grow + re-hash costs O(n) but is rare → insert is amortized O(1).</td></tr>
+        <tr><td><b>Worst case</b></td><td>Many collisions → O(n). String hashes are randomized per process (<code>PYTHONHASHSEED</code>) to stop hash-flooding attacks.</td></tr>
+        <tr><td><b>set</b></td><td>Same hash table, keys only. Fast <code>in</code>, de-duplication and maths: <code>a | b</code>, <code>a &amp; b</code>, <code>a - b</code>, <code>a ^ b</code>.</td></tr>
+        <tr><td><b>Custom class as key</b></td><td>Define <code>__eq__</code> <i>and</i> <code>__hash__</code> on immutable fields. Defining only <code>__eq__</code> sets <code>__hash__ = None</code> → unhashable.</td></tr>
+      </tbody>
+    </table></div>
+
+<pre><code class="language-python">emails = ["a@x.com", "b@x.com", ...]          # 1,000,000 items
+blocked_list = [...]; blocked_set = set(blocked_list)
+[e for e in emails if e in blocked_list]       # O(n × m) → minutes
+[e for e in emails if e in blocked_set]        # O(n)     → milliseconds
+
+d.get("k", 0)              # no KeyError
+d.setdefault("k", []).append(1)
+{**d1, **d2}  /  d1 | d2   # merge (right side wins)</code></pre>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>6. Choosing the right container</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th></th><th>list</th><th>tuple</th><th>set</th><th>dict</th></tr></thead>
+      <tbody>
+        <tr><td><b>Memory model</b></td><td>Dynamic array of pointers + spare room</td><td>Fixed array, exact size</td><td>Hash table (keys)</td><td>Hash table (indices + entries)</td></tr>
+        <tr><td><b>Ordered</b></td><td>✅</td><td>✅</td><td>❌</td><td>✅ insertion order (3.7+)</td></tr>
+        <tr><td><b>Duplicates</b></td><td>✅</td><td>✅</td><td>❌</td><td>keys ❌, values ✅</td></tr>
+        <tr><td><b>Mutable</b></td><td>✅</td><td>❌</td><td>✅ (<code>frozenset</code> ❌)</td><td>✅</td></tr>
+        <tr><td><b>Hashable</b></td><td>❌</td><td>✅ if items are</td><td>❌ (<code>frozenset</code> ✅)</td><td>❌</td></tr>
+        <tr><td><b>Index access</b></td><td>O(1)</td><td>O(1)</td><td>none</td><td>by key O(1)</td></tr>
+        <tr><td><b><code>x in c</code></b></td><td>O(n)</td><td>O(n)</td><td>O(1) avg</td><td>O(1) avg</td></tr>
+        <tr><td><b>Size, 1,000 ints</b></td><td>~8 KB</td><td>~8 KB</td><td>~33 KB</td><td>~37 KB</td></tr>
+        <tr><td><b>Use when</b></td><td>Ordered, growing collection</td><td>Fixed record, dict key, constants</td><td>Uniqueness, membership tests</td><td>Lookup by key, counting, grouping</td></tr>
+      </tbody>
+    </table></div>
+    <p>(Sizes measured on 64-bit CPython 3.13 and count only the container, not the int objects it points to.)</p>
+
+    <div class="callout say"><span class="label">When only a list works</span><p>You need <b>order + duplicates + in-place changes</b> together: a time-ordered event log, a stack, items you sort or reorder, or values you modify by position (<code>scores[3] += 1</code>). Sets drop duplicates and order, tuples can't change, dicts need unique keys.</p></div>
+
+    <h3>collections: the power tools</h3>
+<pre><code class="language-python">from collections import Counter, defaultdict, deque, OrderedDict
+
+Counter("mississippi").most_common(2)     # [('i', 4), ('s', 4)]
+Counter(a=3, b=1) + Counter(a=1)           # Counter({'a': 4, 'b': 1})
+
+groups = defaultdict(list)                 # no KeyError, makes a default on first access
+for name, dept in rows: groups[dept].append(name)
+
+q = deque(maxlen=3)                        # O(1) at both ends; maxlen = sliding window
+q.append(1); q.appendleft(0); q.popleft()
+
+od = OrderedDict(); od.move_to_end("k")    # still useful for LRU-style reordering</code></pre>
+    <div class="grid">
+      <div class="card"><h4>Counter</h4><p>Counting / top-k. A dict subclass of counts.</p></div>
+      <div class="card"><h4>defaultdict</h4><p>Grouping and adjacency lists without <code>if key not in d</code>.</p></div>
+      <div class="card"><h4>deque</h4><p>Queues, BFS, sliding windows. Doubly linked blocks.</p></div>
+      <div class="card"><h4>namedtuple</h4><p>Lightweight immutable records with field names.</p></div>
+    </div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>7. Strings</h2>
+    <div class="grid">
+      <div class="card"><h4>🔒 Immutable</h4><p>Every "change" builds a new string. <code>s[0] = "x"</code> → TypeError.</p></div>
+      <div class="card"><h4>🐢 Concatenating in a loop</h4><p><code>s += piece</code> in a loop can be O(n²). Collect pieces in a list, then <code>"".join(parts)</code> once.</p></div>
+      <div class="card"><h4>🔁 Interning</h4><p>CPython reuses one object for identifier-like strings (<code>"hello"</code>). <code>sys.intern(s)</code> forces it. Still compare with <code>==</code>.</p></div>
+      <div class="card"><h4>🧾 Unicode</h4><p><code>str</code> = text (Unicode). <code>bytes</code> = raw bytes. Convert with <code>.encode()</code> / <code>.decode()</code>.</p></div>
+    </div>
+<pre><code class="language-python">s = "Python"
+s[::-1]            # 'nohtyP'   (slicing: start:stop:step)
+f"{s=}  {3.14159:.2f}  {1234567:,}"    # "s='Python'  3.14  1,234,567"
+" a,b ,c ".strip().split(",")          # ['a', 'b ', 'c']</code></pre>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>8. Assignment vs shallow copy vs deep copy</h2>
+    <div class="callout tip"><span class="label">Analogy</span><p><b>Assignment</b> = giving a friend your house key. <b>Shallow copy</b> = building a new house but sharing the same furniture. <b>Deep copy</b> = new house <i>and</i> new furniture.</p></div>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 1000 270" role="img" aria-label="Three panels. Assignment: a and b point to one outer list which points to one inner list. Shallow copy: two outer lists share the same inner list. Deep copy: two outer lists each with their own inner list.">
+        <defs><marker id="arrow-cp" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+        <rect class="zone" x="10" y="30" width="310" height="180" rx="10"/><text class="zt" x="20" y="22">b = a  (assignment)</text>
+        <rect class="zone" x="345" y="30" width="310" height="180" rx="10"/><text class="zt" x="355" y="22">b = copy.copy(a)  (shallow)</text>
+        <rect class="zone" x="680" y="30" width="310" height="180" rx="10"/><text class="zt" x="690" y="22">b = copy.deepcopy(a)  (deep)</text>
+
+        <g class="node c-user"><rect x="25" y="55" width="50" height="34" rx="6"/><text class="t" x="50" y="77" text-anchor="middle">a</text></g>
+        <g class="node c-user"><rect x="25" y="150" width="50" height="34" rx="6"/><text class="t" x="50" y="172" text-anchor="middle">b</text></g>
+        <g class="node c-serve"><rect x="110" y="98" width="90" height="44" rx="6"/><text class="t" x="155" y="125" text-anchor="middle">outer</text></g>
+        <g class="node c-store"><rect x="225" y="98" width="80" height="44" rx="6"/><text class="t" x="265" y="125" text-anchor="middle">[1, 2]</text></g>
+        <path class="edge" d="M75 72 L110 112" marker-end="url(#arrow-cp)"/>
+        <path class="edge" d="M75 167 L110 130" marker-end="url(#arrow-cp)"/>
+        <path class="edge" d="M200 120 L225 120" marker-end="url(#arrow-cp)"/>
+
+        <g class="node c-user"><rect x="360" y="55" width="50" height="34" rx="6"/><text class="t" x="385" y="77" text-anchor="middle">a</text></g>
+        <g class="node c-user"><rect x="360" y="150" width="50" height="34" rx="6"/><text class="t" x="385" y="172" text-anchor="middle">b</text></g>
+        <g class="node c-serve"><rect x="440" y="50" width="90" height="44" rx="6"/><text class="t" x="485" y="77" text-anchor="middle">outer 1</text></g>
+        <g class="node c-serve"><rect x="440" y="145" width="90" height="44" rx="6"/><text class="t" x="485" y="172" text-anchor="middle">outer 2</text></g>
+        <g class="node c-sec"><rect x="560" y="98" width="80" height="44" rx="6"/><text class="t" x="600" y="125" text-anchor="middle">[1, 2]</text></g>
+        <path class="edge" d="M410 72 L440 72" marker-end="url(#arrow-cp)"/>
+        <path class="edge" d="M410 167 L440 167" marker-end="url(#arrow-cp)"/>
+        <path class="edge" d="M530 72 L560 110" marker-end="url(#arrow-cp)"/>
+        <path class="edge" d="M530 167 L560 130" marker-end="url(#arrow-cp)"/>
+
+        <g class="node c-user"><rect x="695" y="55" width="50" height="34" rx="6"/><text class="t" x="720" y="77" text-anchor="middle">a</text></g>
+        <g class="node c-user"><rect x="695" y="150" width="50" height="34" rx="6"/><text class="t" x="720" y="172" text-anchor="middle">b</text></g>
+        <g class="node c-serve"><rect x="770" y="50" width="90" height="44" rx="6"/><text class="t" x="815" y="77" text-anchor="middle">outer 1</text></g>
+        <g class="node c-serve"><rect x="770" y="145" width="90" height="44" rx="6"/><text class="t" x="815" y="172" text-anchor="middle">outer 2</text></g>
+        <g class="node c-store"><rect x="890" y="50" width="85" height="44" rx="6"/><text class="t" x="932" y="77" text-anchor="middle">[1, 2]</text></g>
+        <g class="node c-store"><rect x="890" y="145" width="85" height="44" rx="6"/><text class="t" x="932" y="172" text-anchor="middle">[1, 2]</text></g>
+        <path class="edge" d="M745 72 L770 72" marker-end="url(#arrow-cp)"/>
+        <path class="edge" d="M745 167 L770 167" marker-end="url(#arrow-cp)"/>
+        <path class="edge" d="M860 72 L890 72" marker-end="url(#arrow-cp)"/>
+        <path class="edge" d="M860 167 L890 167" marker-end="url(#arrow-cp)"/>
+
+        <text class="el" x="165" y="240" text-anchor="middle">everything shared</text>
+        <text class="el" x="500" y="240" text-anchor="middle">outer new, inner SHARED ⚠️</text>
+        <text class="el" x="835" y="240" text-anchor="middle">nothing shared ✅</text>
+      </svg>
+      <figcaption>Figure 5. Shallow copy is only safe when the items inside are immutable.</figcaption>
+    </figure>
+
+<pre><code class="language-python">import copy
+a = [[1, 2], [3]]
+s = copy.copy(a)        # same as a[:], list(a), a.copy()
+d = copy.deepcopy(a)
+a[0].append(99)
+s   # [[1, 2, 99], [3]]   ← shallow copy sees the change
+d   # [[1, 2], [3]]       ← deep copy doesn't
+
+grid = [[0] * 3] * 3    # TRAP: 3 labels on ONE inner list
+grid[0][0] = 1          # [[1,0,0],[1,0,0],[1,0,0]]
+grid = [[0] * 3 for _ in range(3)]   # ✅ three separate lists</code></pre>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>9. Functions: arguments, scope, closures</h2>
+<pre><code class="language-python">def f(pos_only, /, normal, *args, kw_only, **kwargs): ...
+#      ↑ before /      ↑ either way  ↑ extra positionals (tuple)
+#                                          ↑ after * must be named   ↑ extra named (dict)
+f(1, 2, 3, 4, kw_only=5, x=6)   # args=(3, 4), kwargs={'x': 6}</code></pre>
+
+    <h3>The mutable default argument trap</h3>
+<pre><code class="language-python">def add(item, bucket=[]):      # ❌ default list is created ONCE, when def runs
+    bucket.append(item); return bucket
+add(1)  # [1]
+add(2)  # [1, 2]   ← same list again!
+
+def add(item, bucket=None):    # ✅
+    if bucket is None: bucket = []
+    bucket.append(item); return bucket</code></pre>
+
+    <h3>Scope: LEGB</h3>
+    <figure class="diagram">
+      <svg viewBox="0 0 1000 230" role="img" aria-label="Nested scopes: Built-in contains Global, which contains Enclosing, which contains Local. Python looks up names in the order Local, Enclosing, Global, Built-in.">
+        <g class="node c-user"><rect x="10" y="10" width="600" height="210" rx="10"/><text class="t" x="25" y="32">B · Built-in   (len, print, range)</text></g>
+        <g class="node c-serve"><rect x="40" y="45" width="540" height="165" rx="10"/><text class="t" x="55" y="67">G · Global   (module-level names)</text></g>
+        <g class="node c-ai"><rect x="70" y="80" width="480" height="120" rx="10"/><text class="t" x="85" y="102">E · Enclosing   (outer function)</text></g>
+        <g class="node c-store"><rect x="100" y="115" width="420" height="75" rx="10"/><text class="t" x="115" y="140">L · Local   (inside the current function)</text><text class="ts" x="115" y="162">search starts here ↑ and moves outward</text></g>
+        <text class="el" x="650" y="60">Lookup order: L → E → G → B</text>
+        <text class="el" x="650" y="85">First match wins. Nothing found → NameError.</text>
+        <text class="el" x="650" y="120">global x   → assign to module-level x</text>
+        <text class="el" x="650" y="145">nonlocal x → assign to the enclosing function's x</text>
+        <text class="el" x="650" y="180">Assigning anywhere in a function makes</text>
+        <text class="el" x="650" y="198">the name local for the WHOLE function</text>
+        <text class="el" x="650" y="216">→ UnboundLocalError if read before</text>
+      </svg>
+      <figcaption>Figure 6. Like looking for your keys: your pocket, then the room, then the house, then the street.</figcaption>
+    </figure>
+
+    <h3>Closures</h3>
+    <p>A <b>closure</b> is an inner function that <b>remembers</b> variables from the outer function, even after the outer function has returned. Think of a backpack the function carries.</p>
+<pre><code class="language-python">def make_multiplier(n):
+    def times(x):
+        return x * n        # n is remembered
+    return times
+double = make_multiplier(2)
+double(5)                    # 10
+double.__closure__[0].cell_contents   # 2
+
+# Late-binding trap: closures look up the variable when CALLED, not when created
+fs = [lambda: i for i in range(3)]
+[f() for f in fs]                    # [2, 2, 2]  😱
+fs = [lambda i=i: i for i in range(3)]   # [0, 1, 2]  ✅ bind now via default</code></pre>
+    <div class="callout say"><span class="label">Say this</span><p>"Functions are first-class objects: you can pass them, return them and store them. That's what makes closures, decorators and callbacks possible."</p></div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>10. Lambda, comprehensions, built-in helpers</h2>
+    <div class="grid">
+      <div class="card"><h4>λ lambda</h4><p>A one-line, nameless function with a single expression. Best as a short <code>key=</code> or callback. No statements, no annotations.</p><pre><code class="language-python">sorted(users, key=lambda u: u.age)</code></pre></div>
+      <div class="card"><h4>📋 Comprehensions</h4><p>Build a collection in one readable line. Usually faster than a <code>for</code> + <code>append</code> loop (no repeated method lookup).</p><pre><code class="language-python">[x*x for x in nums if x &gt; 0]
+{w: len(w) for w in words}
+{x % 3 for x in nums}
+(x*x for x in nums)   # generator</code></pre></div>
+    </div>
+<pre><code class="language-python">list(map(str.upper, ["a", "b"]))        # ['A', 'B']
+list(filter(None, [0, 1, "", "x"]))      # [1, 'x']   (drops falsy values)
+list(zip([1, 2, 3], "ab"))               # [(1, 'a'), (2, 'b')]  stops at the shortest
+for i, v in enumerate(["a", "b"], start=1): ...
+any(x &gt; 10 for x in nums); all(...)     # short-circuit
+from functools import reduce; reduce(lambda a, b: a * b, [1, 2, 3, 4])   # 24
+[[r[i] for r in M] for i in range(len(M[0]))]    # nested comprehension: transpose</code></pre>
+    <div class="callout warn"><span class="label">Gotcha</span><p>If a comprehension needs three conditions and two loops, write a normal loop. Readability beats cleverness. Never use a list comprehension just for side effects (<code>[print(x) for x in L]</code>).</p></div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>11. Iterators and generators</h2>
+    <div class="callout tip"><span class="label">Analogy</span><p>A <b>list</b> is a buffet: every dish is cooked and on the table at once. A <b>generator</b> is a chef who cooks the next dish only when you ask. It uses almost no memory and can even be infinite.</p></div>
+
+    <div class="flow">iterable  (list, str, dict, file)  ──iter()──▶  iterator  ──next()──▶ item, item, item … StopIteration
+for x in L:   is really:   it = iter(L);  while True: x = next(it)  (stops on StopIteration)</div>
+
+<pre><code class="language-python">def read_big_file(path):
+    with open(path) as f:
+        for line in f:
+            yield line.strip()        # pauses here, keeps local state, resumes on next()
+
+lines = read_big_file("10GB.log")     # nothing read yet: lazy
+for line in lines: ...                # one line in memory at a time
+
+import sys
+sys.getsizeof([x for x in range(10**6)])   # ~8,400,000 bytes
+sys.getsizeof((x for x in range(10**6)))   # ~200 bytes
+
+def chain(*its):
+    for it in its:
+        yield from it                 # delegate to a sub-iterator</code></pre>
+    <div class="table-wrap"><table>
+      <thead><tr><th></th><th>List</th><th>Generator</th></tr></thead>
+      <tbody>
+        <tr><td>Memory</td><td>All items</td><td>One item + state</td></tr>
+        <tr><td>Reuse</td><td>Loop many times</td><td><b>One pass only</b>; exhausted afterwards</td></tr>
+        <tr><td>len(), indexing</td><td>✅</td><td>❌</td></tr>
+        <tr><td>Best for</td><td>Small data, random access</td><td>Streams, big files, pipelines, infinite sequences</td></tr>
+      </tbody>
+    </table></div>
+    <div class="callout warn"><span class="label">Gotcha</span><p><code>gen = (x for x in L); sum(gen); sum(gen)</code> → second sum is <b>0</b>. The generator was used up. Use <code>itertools</code> (<code>islice</code>, <code>chain</code>, <code>groupby</code>, <code>tee</code>) for lazy pipelines.</p></div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>12. Recursion</h2>
+    <div class="callout tip"><span class="label">Analogy</span><p><b>Russian dolls</b>: open a doll, find a smaller doll, repeat until the smallest one (the <b>base case</b>), then close them back up in reverse order. Each open doll is a <b>stack frame</b> waiting for the one inside.</p></div>
+    <div class="flow">fact(3) → 3 * fact(2)
+              → 2 * fact(1)
+                    → 1          ← base case: stop
+              ← 2 * 1 = 2
+       ← 3 * 2 = 6</div>
+<pre><code class="language-python">def fact(n):
+    if n &lt;= 1:            # base case: without it → RecursionError
+        return 1
+    return n * fact(n - 1)
+
+import sys; sys.getrecursionlimit()   # 1000 by default. Python has NO tail-call optimisation.
+
+from functools import lru_cache
+@lru_cache(maxsize=None)              # memoization: remember answers
+def fib(n):
+    return n if n &lt; 2 else fib(n-1) + fib(n-2)
+fib(100)   # instant. Without the cache: O(2ⁿ) calls, would never finish.</code></pre>
+    <div class="callout say"><span class="label">Say this</span><p>"Recursion fits tree-shaped problems: tree and graph traversal, divide and conquer, nested JSON. In Python I keep depth small or convert to a loop with an explicit stack, because there's no tail-call optimisation and the default limit is 1000 frames."</p></div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>13. Decorators</h2>
+    <div class="callout tip"><span class="label">Analogy</span><p>A decorator is <b>gift wrapping</b>: the gift (your function) is unchanged, but the wrapper adds something around it: timing, logging, retries, caching, auth checks.</p></div>
+    <div class="flow">@timer
+def train(): ...         is exactly         train = timer(train)
+
+call train()  →  wrapper()  →  [before]  →  original train()  →  [after]  →  return result</div>
+<pre><code class="language-python">import functools, time
+
+def timer(func):
+    @functools.wraps(func)                 # keeps func.__name__ and __doc__
+    def wrapper(*args, **kwargs):
+        t = time.perf_counter()
+        result = func(*args, **kwargs)
+        print(f"{func.__name__} took {time.perf_counter() - t:.3f}s")
+        return result
+    return wrapper
+
+# decorator WITH arguments = one more layer
+def retry(times=3):
+    def deco(func):
+        @functools.wraps(func)
+        def wrapper(*a, **kw):
+            for i in range(times):
+                try: return func(*a, **kw)
+                except Exception:
+                    if i == times - 1: raise
+        return wrapper
+    return deco
+
+@timer
+@retry(times=3)        # stacking: applied bottom-up → timer(retry(3)(call_api))
+def call_api(): ...</code></pre>
+    <div class="grid">
+      <div class="card"><h4>Built-in decorators</h4><p><code>@property</code>, <code>@classmethod</code>, <code>@staticmethod</code>, <code>@functools.lru_cache</code> / <code>@cache</code>, <code>@dataclass</code>, <code>@abstractmethod</code>, <code>@contextmanager</code>.</p></div>
+      <div class="card"><h4>Why <code>@wraps</code>?</h4><p>Without it, the decorated function's name becomes <code>wrapper</code>, which breaks logs, docs, debugging and tools like FastAPI that read signatures.</p></div>
+    </div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>14. Classes and objects</h2>
+    <div class="callout tip"><span class="label">Analogy</span><p>A <b>class</b> is a <b>cookie cutter</b>, an <b>object</b> is a cookie. Same shape, but each cookie can have its own icing (instance attributes).</p></div>
+<pre><code class="language-python">class Account:
+    bank = "PyBank"                    # class attribute: shared by ALL accounts
+
+    def __new__(cls, *args, **kwargs): # 1. CREATES the object (rarely overridden)
+        return super().__new__(cls)
+
+    def __init__(self, owner, balance=0):   # 2. INITIALISES the new object
+        self.owner = owner             # instance attributes: per object
+        self.balance = balance
+
+    def deposit(self, amount):         # instance method: gets self
+        self.balance += amount
+
+    @classmethod
+    def from_csv(cls, line):           # class method: gets cls → alternative constructor
+        owner, bal = line.split(",")
+        return cls(owner, float(bal))
+
+    @staticmethod
+    def is_valid_amount(x):            # static method: gets nothing, just lives in the class
+        return x &gt; 0
+
+acc = Account.from_csv("ann,100")      # works for subclasses too, because of cls</code></pre>
+
+    <div class="table-wrap"><table>
+      <thead><tr><th>Method type</th><th>First arg</th><th>Can access</th><th>Typical use</th></tr></thead>
+      <tbody>
+        <tr><td><b>Instance</b> (normal)</td><td><code>self</code></td><td>Object + class data</td><td>Behaviour of one object</td></tr>
+        <tr><td><b>@classmethod</b></td><td><code>cls</code></td><td>Class data, not one object</td><td>Alternative constructors, factories, counters</td></tr>
+        <tr><td><b>@staticmethod</b></td><td>none</td><td>Neither (only its arguments)</td><td>Helper that belongs with the class logically</td></tr>
+      </tbody>
+    </table></div>
+
+    <div class="callout tip"><span class="label">"Static vs dynamic" in interviews</span><p>Two meanings come up. (1) <b>Static vs instance methods</b>, as in the table above. (2) <b>Static vs dynamic typing</b>: Python is <b>dynamically typed</b> (a name can point to any type, checked at run time) and <b>strongly typed</b> (<code>"1" + 1</code> is an error, no silent conversion). Type hints add optional <i>static</i> checking via mypy or pyright.</p></div>
+
+<pre><code class="language-python">class Dog:
+    tricks = []                 # ❌ shared mutable class attribute
+    def add(self, t): self.tricks.append(t)
+a, b = Dog(), Dog(); a.add("sit"); b.tricks    # ['sit']  😱 → create it in __init__ instead</code></pre>
+    <div class="callout say"><span class="label">__new__ vs __init__</span><p>"<code>__new__</code> creates and returns the instance (it's a static method that takes <code>cls</code>). <code>__init__</code> fills it in and returns None. You override <code>__new__</code> only for immutable subclasses like a custom <code>str</code>/<code>tuple</code>, singletons or metaclass tricks."</p></div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>15. Inheritance: parent, child, super(), MRO</h2>
+<pre><code class="language-python">class Animal:                          # parent / base / super class
+    def __init__(self, name): self.name = name
+    def speak(self): return "..."
+
+class Dog(Animal):                     # child / derived / sub class
+    def __init__(self, name, breed):
+        super().__init__(name)         # reuse the parent's setup
+        self.breed = breed
+    def speak(self): return "Woof"     # override
+
+isinstance(Dog("r", "lab"), Animal)    # True
+issubclass(Dog, Animal)                # True</code></pre>
+
+    <div class="grid">
+      <div class="card"><h4>Single</h4><p>Dog → Animal</p></div>
+      <div class="card"><h4>Multilevel</h4><p>Puppy → Dog → Animal</p></div>
+      <div class="card"><h4>Hierarchical</h4><p>Dog, Cat → Animal</p></div>
+      <div class="card"><h4>Multiple</h4><p>FlyingCar → Car, Plane. Mixins are a common safe use.</p></div>
+    </div>
+
+    <h3>The diamond problem and MRO</h3>
+    <figure class="diagram">
+      <svg viewBox="0 0 1000 270" role="img" aria-label="Diamond: D inherits from B and C, both inherit from A. The MRO of D is D, B, C, A, object.">
+        <defs><marker id="arrow-mro" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+        <g class="node c-serve"><rect x="150" y="15" width="130" height="50" rx="8"/><text class="t" x="215" y="45" text-anchor="middle">A · greet()</text></g>
+        <g class="node c-ai"><rect x="30" y="110" width="130" height="50" rx="8"/><text class="t" x="95" y="140" text-anchor="middle">B(A) · greet()</text></g>
+        <g class="node c-ai"><rect x="270" y="110" width="130" height="50" rx="8"/><text class="t" x="335" y="140" text-anchor="middle">C(A) · greet()</text></g>
+        <g class="node c-store"><rect x="150" y="205" width="130" height="50" rx="8"/><text class="t" x="215" y="235" text-anchor="middle">D(B, C)</text></g>
+        <path class="edge" d="M195 205 L115 160" marker-end="url(#arrow-mro)"/>
+        <path class="edge" d="M235 205 L315 160" marker-end="url(#arrow-mro)"/>
+        <path class="edge" d="M95 110 L185 65" marker-end="url(#arrow-mro)"/>
+        <path class="edge" d="M335 110 L245 65" marker-end="url(#arrow-mro)"/>
+        <text class="zt" x="480" y="95">D.__mro__ — lookup order (C3 linearization)</text>
+        <g class="node c-store"><rect x="480" y="110" width="80" height="46" rx="8"/><text class="t" x="520" y="138" text-anchor="middle">D</text></g>
+        <g class="node c-ai"><rect x="580" y="110" width="80" height="46" rx="8"/><text class="t" x="620" y="138" text-anchor="middle">B</text></g>
+        <g class="node c-ai"><rect x="680" y="110" width="80" height="46" rx="8"/><text class="t" x="720" y="138" text-anchor="middle">C</text></g>
+        <g class="node c-serve"><rect x="780" y="110" width="80" height="46" rx="8"/><text class="t" x="820" y="138" text-anchor="middle">A</text></g>
+        <g class="node c-user"><rect x="880" y="110" width="100" height="46" rx="8"/><text class="t" x="930" y="138" text-anchor="middle">object</text></g>
+        <path class="edge" d="M560 133 L580 133" marker-end="url(#arrow-mro)"/>
+        <path class="edge" d="M660 133 L680 133" marker-end="url(#arrow-mro)"/>
+        <path class="edge" d="M760 133 L780 133" marker-end="url(#arrow-mro)"/>
+        <path class="edge" d="M860 133 L880 133" marker-end="url(#arrow-mro)"/>
+        <text class="el" x="480" y="190">Left-to-right as written, children before parents,</text>
+        <text class="el" x="480" y="208">each class once. super() means "next in the MRO",</text>
+        <text class="el" x="480" y="226">not "my parent" → A.__init__ runs only once.</text>
+      </svg>
+      <figcaption>Figure 7. <code>D().greet()</code> uses B's version. Check with <code>D.__mro__</code> or <code>D.mro()</code>.</figcaption>
+    </figure>
+    <div class="callout say"><span class="label">Composition over inheritance</span><p>"Inheritance is an <b>is-a</b> relationship (a Dog is an Animal). Composition is <b>has-a</b> (a Car has an Engine). I default to composition because it's easier to change and test, and use inheritance for real is-a hierarchies or small mixins."</p></div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>16. The four OOP pillars, dunder methods, dataclasses</h2>
+    <div class="grid">
+      <div class="card"><h4>🔐 Encapsulation</h4><p>Bundle data + methods, hide internals. Python uses conventions: <code>_x</code> = "internal, please don't touch"; <code>__x</code> = name-mangled to <code>_Class__x</code> (avoids clashes in subclasses, not real privacy).</p></div>
+      <div class="card"><h4>🎭 Abstraction</h4><p>Show <i>what</i>, hide <i>how</i>. <code>abc.ABC</code> + <code>@abstractmethod</code> forces subclasses to implement methods; the base can't be instantiated.</p></div>
+      <div class="card"><h4>🧬 Inheritance</h4><p>Reuse and extend a parent's behaviour (section 15).</p></div>
+      <div class="card"><h4>🦆 Polymorphism</h4><p>One interface, many forms: <code>shape.area()</code> works for Circle and Square. <b>Duck typing</b>: "if it quacks like a duck", any object with the right method works, no shared parent needed.</p></div>
+    </div>
+<pre><code class="language-python">from abc import ABC, abstractmethod
+class Shape(ABC):
+    @abstractmethod
+    def area(self): ...
+
+class Circle(Shape):
+    def __init__(self, r): self._r = r
+    @property                      # getter: c.radius (no brackets)
+    def radius(self): return self._r
+    @radius.setter                 # setter with validation
+    def radius(self, v):
+        if v &lt;= 0: raise ValueError("radius must be positive")
+        self._r = v
+    def area(self): return 3.14159 * self._r ** 2
+
+Shape()        # TypeError: can't instantiate abstract class</code></pre>
+
+    <h3>Dunder (magic) methods</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Method</th><th>Triggered by</th><th>Method</th><th>Triggered by</th></tr></thead>
+      <tbody>
+        <tr><td><code>__init__</code></td><td><code>Obj()</code></td><td><code>__len__</code></td><td><code>len(obj)</code></td></tr>
+        <tr><td><code>__repr__</code></td><td>debugger, REPL, <code>repr()</code> (for developers)</td><td><code>__getitem__</code></td><td><code>obj[k]</code></td></tr>
+        <tr><td><code>__str__</code></td><td><code>print()</code>, <code>str()</code> (for users)</td><td><code>__iter__</code> / <code>__next__</code></td><td><code>for x in obj</code></td></tr>
+        <tr><td><code>__eq__</code>, <code>__lt__</code></td><td><code>==</code>, <code>&lt;</code>, sorting</td><td><code>__contains__</code></td><td><code>x in obj</code></td></tr>
+        <tr><td><code>__hash__</code></td><td>dict key, set member</td><td><code>__call__</code></td><td><code>obj()</code></td></tr>
+        <tr><td><code>__add__</code></td><td><code>a + b</code></td><td><code>__enter__</code> / <code>__exit__</code></td><td><code>with obj:</code></td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>@dataclass and __slots__</h3>
+<pre><code class="language-python">from dataclasses import dataclass, field
+
+@dataclass(frozen=True, slots=True)      # auto __init__, __repr__, __eq__; frozen → immutable + hashable
+class Point:
+    x: float
+    y: float = 0.0
+    tags: list = field(default_factory=list)   # safe mutable default
+
+class Pixel:
+    __slots__ = ("x", "y")    # no per-object __dict__ → ~40-50% less memory for millions of objects</code></pre>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>17. Design patterns and SOLID</h2>
+    <div class="grid">
+      <div class="card"><h4>1️⃣ Singleton</h4><p>Exactly one instance (DB pool, config). In Python, a <b>module</b> is already a singleton: put the object at module level and import it.</p></div>
+      <div class="card"><h4>🏭 Factory</h4><p>One function decides which class to build. <code>get_model("xgb") → XGBModel()</code>. Hides the concrete classes from callers.</p></div>
+      <div class="card"><h4>♟️ Strategy</h4><p>Swap an algorithm at run time. In Python, just pass a function: <code>train(loss=focal_loss)</code>.</p></div>
+      <div class="card"><h4>👀 Observer</h4><p>Subscribers get notified when something happens: callbacks, event buses, Keras callbacks.</p></div>
+      <div class="card"><h4>🔌 Adapter</h4><p>Wrap one interface to look like another: a common <code>LLMClient.generate()</code> over OpenAI, Anthropic and Vertex SDKs.</p></div>
+      <div class="card"><h4>🎁 Decorator pattern</h4><p>Add behaviour by wrapping an object without changing it: Python's <code>@decorator</code> is the function version.</p></div>
+    </div>
+<pre><code class="language-python">MODELS = {"xgb": XGBModel, "rf": RandomForestModel}     # factory via a registry dict
+def get_model(name, **kw):
+    try: return MODELS[name](**kw)
+    except KeyError: raise ValueError(f"unknown model {name!r}")</code></pre>
+
+    <div class="table-wrap"><table>
+      <thead><tr><th>SOLID</th><th>Meaning</th><th>Data/ML example</th></tr></thead>
+      <tbody>
+        <tr><td><b>S</b>ingle responsibility</td><td>One class, one reason to change</td><td>Split <code>DataLoader</code>, <code>FeatureBuilder</code>, <code>Trainer</code></td></tr>
+        <tr><td><b>O</b>pen/closed</td><td>Extend without editing existing code</td><td>Add a new model to the registry, don't edit <code>if/elif</code></td></tr>
+        <tr><td><b>L</b>iskov substitution</td><td>A child must work wherever the parent works</td><td>Every <code>Model</code> subclass honours <code>fit/predict</code></td></tr>
+        <tr><td><b>I</b>nterface segregation</td><td>Small, focused interfaces</td><td><code>Readable</code> and <code>Writable</code> instead of one giant <code>Storage</code></td></tr>
+        <tr><td><b>D</b>ependency inversion</td><td>Depend on abstractions; inject dependencies</td><td>Pass the <code>VectorStore</code> into the service so tests can use a fake</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>18. Error handling and context managers</h2>
+    <figure class="diagram">
+      <svg viewBox="0 0 1000 220" role="img" aria-label="try block: if no error, else runs, then finally. If an error is raised, the matching except runs, then finally. finally always runs, then the program continues.">
+        <defs><marker id="arrow-ex" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+        <g class="node c-serve"><rect x="15" y="80" width="160" height="60" rx="8"/><text class="t" x="95" y="106" text-anchor="middle">try:</text><text class="ts" x="95" y="125" text-anchor="middle">risky code</text></g>
+        <g class="node c-store"><rect x="290" y="15" width="200" height="60" rx="8"/><text class="t" x="390" y="41" text-anchor="middle">else:</text><text class="ts" x="390" y="60" text-anchor="middle">only if NO exception</text></g>
+        <g class="node c-sec"><rect x="290" y="145" width="200" height="60" rx="8"/><text class="t" x="390" y="171" text-anchor="middle">except ValueError as e:</text><text class="ts" x="390" y="190" text-anchor="middle">only if it matches</text></g>
+        <g class="node c-ai"><rect x="590" y="80" width="190" height="60" rx="8"/><text class="t" x="685" y="106" text-anchor="middle">finally:</text><text class="ts" x="685" y="125" text-anchor="middle">ALWAYS · cleanup</text></g>
+        <g class="node c-user"><rect x="830" y="80" width="155" height="60" rx="8"/><text class="t" x="907" y="115" text-anchor="middle">continue</text></g>
+        <path class="edge" d="M175 100 L290 50" marker-end="url(#arrow-ex)"/>
+        <path class="edge" d="M175 120 L290 170" marker-end="url(#arrow-ex)"/>
+        <path class="edge" d="M490 45 L590 100" marker-end="url(#arrow-ex)"/>
+        <path class="edge" d="M490 175 L590 120" marker-end="url(#arrow-ex)"/>
+        <path class="edge" d="M780 110 L830 110" marker-end="url(#arrow-ex)"/>
+        <text class="el" x="200" y="60">no error</text>
+        <text class="el" x="200" y="172">error raised</text>
+        <text class="el" x="590" y="170">runs even after return, break</text>
+        <text class="el" x="590" y="186">or an unhandled exception</text>
+      </svg>
+      <figcaption>Figure 8. Keep <code>try</code> small, put the "success" code in <code>else</code>, cleanup in <code>finally</code>.</figcaption>
+    </figure>
+
+<pre><code class="language-python">class DataValidationError(Exception):           # custom exception: subclass Exception
+    """Raised when input data fails validation."""
+
+def load(path):
+    try:
+        f = open(path)
+    except FileNotFoundError as e:
+        raise DataValidationError(f"missing {path}") from e   # keeps the original cause
+    else:
+        with f: return f.read()
+    finally:
+        print("load attempted")                 # always runs
+
+try: ...
+except (KeyError, IndexError): ...              # catch several
+except Exception as e: log.exception(e); raise  # log, then re-raise
+# ❌ bare "except:" also catches KeyboardInterrupt and SystemExit
+
+def f():
+    try: return 1
+    finally: return 2      # f() → 2   (finally wins; don't do this)</code></pre>
+
+    <div class="flow">BaseException
+ ├── SystemExit, KeyboardInterrupt, GeneratorExit      ← don't catch these by accident
+ └── Exception                                         ← catch from here down
+      ├── ArithmeticError → ZeroDivisionError
+      ├── LookupError → KeyError, IndexError
+      ├── ValueError, TypeError, AttributeError, NameError
+      ├── OSError → FileNotFoundError, PermissionError, TimeoutError
+      └── your custom errors</div>
+
+    <div class="grid">
+      <div class="card"><h4>EAFP (Pythonic)</h4><p>"Easier to Ask Forgiveness than Permission": just try, and catch the error.</p><pre><code class="language-python">try: v = d["k"]
+except KeyError: v = 0</code></pre></div>
+      <div class="card"><h4>LBYL</h4><p>"Look Before You Leap": check first. Can race in concurrent code (file deleted between check and open).</p><pre><code class="language-python">if "k" in d: v = d["k"]</code></pre></div>
+    </div>
+
+    <h3>Context managers (<code>with</code>)</h3>
+    <div class="callout tip"><span class="label">Analogy</span><p>A <b>hotel key card</b>: you check in (<code>__enter__</code>), use the room, and checkout (<code>__exit__</code>) happens automatically, even if you leave in a hurry (exception).</p></div>
+<pre><code class="language-python">class Timer:
+    def __enter__(self):
+        self.t = time.perf_counter(); return self
+    def __exit__(self, exc_type, exc, tb):
+        print(time.perf_counter() - self.t)
+        return False          # False → don't swallow the exception
+
+from contextlib import contextmanager
+@contextmanager
+def db_session():
+    s = Session()
+    try:    yield s; s.commit()       # code before yield = enter, after = exit
+    except: s.rollback(); raise
+    finally: s.close()
+
+with open("a.txt") as f, db_session() as s: ...</code></pre>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>19. Memory management and garbage collection</h2>
+    <div class="grid">
+      <div class="card"><h4>① Reference counting</h4><p>Each object counts how many labels point to it. Count hits 0 → freed <b>immediately</b>. <code>sys.getrefcount(x)</code>.</p></div>
+      <div class="card"><h4>② Cyclic GC</h4><p>Catches cycles (<code>a.b = b; b.a = a</code>) that ref counting can't. Generational: young objects are checked more often. <code>gc.collect()</code>.</p></div>
+      <div class="card"><h4>③ pymalloc</h4><p>Small objects (≤512 bytes) come from pre-allocated pools, so creating them is fast. Freed memory may not go back to the OS right away.</p></div>
+      <div class="card"><h4>④ Tools</h4><p><code>del x</code> removes a label (not the object). <code>weakref</code> refers without keeping alive (caches). <code>tracemalloc</code> finds leaks.</p></div>
+    </div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>20. The GIL and concurrency</h2>
+    <div class="callout tip"><span class="label">Analogy</span><p>The <b>GIL</b> (Global Interpreter Lock) is the <b>one microphone</b> in a meeting. Many people (threads) can be in the room, but only the one holding the mic speaks Python. While someone waits for a phone call (I/O), they put the mic down and others can talk. That's why threads help with I/O but not with heavy maths.</p></div>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 1000 290" role="img" aria-label="Timeline. With threads and the GIL, two threads take turns and never run Python at the same time. With multiprocessing, two processes run fully in parallel and finish sooner. With asyncio, one thread switches between tasks A, B and C whenever a task waits for I/O.">
+        <text class="zt" x="15" y="25">threading (CPU-bound) — take turns</text>
+        <text class="el" x="15" y="58">Thread 1</text><text class="el" x="15" y="88">Thread 2</text>
+        <g class="node c-serve"><rect x="200" y="42" width="100" height="24" rx="4"/><rect x="400" y="42" width="100" height="24" rx="4"/><rect x="600" y="42" width="100" height="24" rx="4"/></g>
+        <g class="node c-ai"><rect x="300" y="72" width="100" height="24" rx="4"/><rect x="500" y="72" width="100" height="24" rx="4"/><rect x="700" y="72" width="100" height="24" rx="4"/></g>
+        <text class="el" x="820" y="78">done at 800 · no speed-up</text>
+
+        <text class="zt" x="15" y="130">multiprocessing — truly parallel</text>
+        <text class="el" x="15" y="163">Process 1</text><text class="el" x="15" y="193">Process 2</text>
+        <g class="node c-store"><rect x="200" y="147" width="300" height="24" rx="4"/><rect x="200" y="177" width="300" height="24" rx="4"/></g>
+        <text class="el" x="520" y="183">done at 500 · ~2× faster (separate GILs)</text>
+
+        <text class="zt" x="15" y="235">asyncio — one thread, switch at await</text>
+        <text class="el" x="15" y="268">Event loop</text>
+        <g class="node c-ingest"><rect x="200" y="252" width="40" height="24" rx="4"/><text class="t" x="220" y="269" text-anchor="middle">A</text></g>
+        <g class="node c-ai"><rect x="242" y="252" width="40" height="24" rx="4"/><text class="t" x="262" y="269" text-anchor="middle">B</text></g>
+        <g class="node c-serve"><rect x="284" y="252" width="40" height="24" rx="4"/><text class="t" x="304" y="269" text-anchor="middle">C</text></g>
+        <path class="edge dash" d="M330 264 L470 264"/>
+        <text class="el" x="345" y="248">all three wait on network</text>
+        <g class="node c-ingest"><rect x="475" y="252" width="40" height="24" rx="4"/><text class="t" x="495" y="269" text-anchor="middle">A</text></g>
+        <g class="node c-serve"><rect x="517" y="252" width="40" height="24" rx="4"/><text class="t" x="537" y="269" text-anchor="middle">C</text></g>
+        <g class="node c-ai"><rect x="559" y="252" width="40" height="24" rx="4"/><text class="t" x="579" y="269" text-anchor="middle">B</text></g>
+        <text class="el" x="620" y="269">waits overlap → great for 1,000s of I/O calls</text>
+      </svg>
+      <figcaption>Figure 9. Same CPU work: threads take turns because of the GIL; processes run side by side; asyncio overlaps waiting.</figcaption>
+    </figure>
+
+    <div class="table-wrap"><table>
+      <thead><tr><th></th><th>threading</th><th>multiprocessing</th><th>asyncio</th></tr></thead>
+      <tbody>
+        <tr><td><b>Best for</b></td><td>I/O-bound, few dozen tasks, blocking libraries</td><td><b>CPU-bound</b> (feature engineering, parsing, pure-Python maths)</td><td>I/O-bound, <b>thousands</b> of connections (LLM calls, web APIs)</td></tr>
+        <tr><td><b>Parallel CPU?</b></td><td>❌ (GIL)</td><td>✅ one GIL per process</td><td>❌ single thread</td></tr>
+        <tr><td><b>Memory</b></td><td>Shared, cheap</td><td>Separate, data is pickled between processes</td><td>Shared, cheapest</td></tr>
+        <tr><td><b>Switching</b></td><td>OS decides (pre-emptive)</td><td>OS</td><td>You decide at <code>await</code> (cooperative)</td></tr>
+        <tr><td><b>Main risk</b></td><td>Race conditions → use <code>Lock</code></td><td>Start-up and pickling cost</td><td>One blocking call freezes everything</td></tr>
+        <tr><td><b>API</b></td><td><code>ThreadPoolExecutor</code></td><td><code>ProcessPoolExecutor</code>, <code>Pool</code></td><td><code>async def</code>, <code>await</code>, <code>asyncio.gather</code></td></tr>
+      </tbody>
+    </table></div>
+
+<pre><code class="language-python">from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
+with ThreadPoolExecutor(max_workers=16) as ex:          # I/O: download 100 files
+    pages = list(ex.map(download, urls))
+with ProcessPoolExecutor() as ex:                       # CPU: one worker per core
+    feats = list(ex.map(heavy_feature_fn, chunks))
+
+import asyncio
+async def fetch_all(urls):
+    sem = asyncio.Semaphore(20)                         # cap concurrency
+    async def one(u):
+        async with sem: return await client.get(u)
+    return await asyncio.gather(*(one(u) for u in urls))
+asyncio.run(fetch_all(urls))</code></pre>
+
+    <div class="callout warn"><span class="label">GIL myths</span>
+      <ul>
+        <li><b>"GIL makes my code thread-safe."</b> No. <code>counter += 1</code> is several bytecodes; a thread can switch in the middle. Use a <code>Lock</code>.</li>
+        <li><b>"Python can't use multiple cores."</b> It can: multiprocessing, and C extensions (NumPy, pandas, PyTorch) <b>release the GIL</b> during heavy work.</li>
+        <li><b>"The GIL is gone."</b> Python 3.13 added an <b>optional free-threaded build</b> (PEP 703, <code>python3.13t</code>), officially supported from 3.14, but the default build still has the GIL and some C extensions aren't ready.</li>
+      </ul></div>
+    <div class="callout say"><span class="label">Say this</span><p>"The GIL exists because CPython's reference counting isn't thread-safe; one big lock was simpler and faster for single-threaded code than locking every object. My rule: I/O-bound → asyncio or threads, CPU-bound → processes or vectorised C code."</p></div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>21. Performance optimization</h2>
+    <div class="flow">1. Measure  →  2. Find the hotspot  →  3. Fix the algorithm / data structure  →  4. Push work into C  →  5. Parallelise  →  6. Measure again</div>
+    <div class="grid">
+      <div class="card"><h4>⏱️ Measure</h4><p><code>timeit</code> (micro), <code>cProfile</code> + <code>snakeviz</code> (which function), <code>line_profiler</code> (which line), <code>tracemalloc</code> / <code>memray</code> (memory), <code>py-spy</code> (live process).</p></div>
+      <div class="card"><h4>🧠 Algorithm first</h4><p>list lookup in a loop O(n²) → set O(n). Biggest wins come from Big-O, not micro-tweaks.</p></div>
+      <div class="card"><h4>🏗️ Built-ins are C</h4><p><code>sum</code>, <code>sorted</code>, <code>min</code>, <code>str.join</code>, comprehensions, <code>itertools</code> all beat hand-written loops.</p></div>
+      <div class="card"><h4>🧮 Vectorise</h4><p>NumPy/pandas operate on whole arrays in C: 10–100× faster than Python loops (page 14).</p></div>
+      <div class="card"><h4>💾 Cache</h4><p><code>@lru_cache</code> for pure functions; avoid recomputing inside loops; hoist attribute lookups to locals.</p></div>
+      <div class="card"><h4>🪶 Memory</h4><p>Generators for streams, <code>__slots__</code> for millions of objects, right dtypes (<code>int32</code>, <code>category</code>).</p></div>
+      <div class="card"><h4>🚀 Go faster</h4><p>Numba (<code>@njit</code>), Cython, PyPy, Rust via PyO3, Polars instead of pandas for big data.</p></div>
+      <div class="card"><h4>🔀 Parallel</h4><p>Processes for CPU, asyncio for I/O (section 20). Batch API calls.</p></div>
+    </div>
+<pre><code class="language-python">python -m cProfile -s cumtime train.py | head -20
+python -m timeit -s "L=list(range(10**5)); S=set(L)" "99999 in L"   # ~600 µs
+python -m timeit -s "L=list(range(10**5)); S=set(L)" "99999 in S"   # ~0.02 µs</code></pre>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>22. Modules, packages and project structure</h2>
+    <div class="grid">
+      <div class="card"><h4>📄 Module</h4><p>One <code>.py</code> file. <code>import utils</code>.</p></div>
+      <div class="card"><h4>📁 Package</h4><p>A folder of modules, usually with <code>__init__.py</code> (runs on import, can re-export names). <code>from mypkg.io import load</code>.</p></div>
+      <div class="card"><h4>📦 Library / distribution</h4><p>One or more packages built into a wheel and installed with <code>pip</code> from PyPI.</p></div>
+    </div>
+<pre><code class="language-python"># utils.py
+def helper(): ...
+if __name__ == "__main__":     # True only when run directly (python utils.py)
+    helper()                   # NOT when imported → imports have no side effects</code></pre>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Fact</th><th>Why it matters</th></tr></thead>
+      <tbody>
+        <tr><td>A module runs <b>once</b>, then is cached in <code>sys.modules</code></td><td>Second import is free; module-level objects act as singletons</td></tr>
+        <tr><td>Search path: script dir → <code>PYTHONPATH</code> → site-packages (<code>sys.path</code>)</td><td>A local file named <code>json.py</code> shadows the standard library</td></tr>
+        <tr><td>Absolute (<code>from pkg.a import x</code>) vs relative (<code>from .a import x</code>)</td><td>Prefer absolute; relative only inside a package</td></tr>
+        <tr><td>Circular import (a imports b imports a)</td><td>Fix by moving shared code to a third module or importing inside the function</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>Production project layout</h3>
+<pre><code>my-project/
+├── pyproject.toml          # name, deps, tool config (ruff, pytest, mypy) — one file
+├── README.md
+├── src/
+│   └── my_project/         # src layout: tests run against the INSTALLED package
+│       ├── __init__.py
+│       ├── config.py       # settings from env (pydantic-settings)
+│       ├── data/           # loading, validation
+│       ├── features/
+│       ├── models/
+│       └── api/            # FastAPI app
+├── tests/
+│   ├── conftest.py         # shared fixtures
+│   └── test_features.py
+└── .github/workflows/ci.yml   # lint → type-check → test on every push</code></pre>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Tool</th><th>Job</th></tr></thead>
+      <tbody>
+        <tr><td><code>venv</code></td><td>Isolated environment per project: <code>python -m venv .venv</code></td></tr>
+        <tr><td><code>pip</code> + <code>requirements.txt</code></td><td>Classic install; pin versions for reproducibility</td></tr>
+        <tr><td><code>uv</code></td><td>Very fast all-in-one (venv, install, lockfile, Python versions). Common default today.</td></tr>
+        <tr><td><code>poetry</code></td><td>Dependency management + lockfile + packaging</td></tr>
+        <tr><td><code>ruff</code></td><td>Linter + formatter (replaces flake8, isort, black)</td></tr>
+        <tr><td><code>logging</code></td><td>Use instead of <code>print</code>: levels, timestamps, handlers, JSON logs</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>23. Type hints and Pydantic</h2>
+<pre><code class="language-python">from typing import Optional, Protocol, TypedDict, Literal
+
+def top_k(scores: dict[str, float], k: int = 5) -&gt; list[str]: ...
+def find(id: int) -&gt; Optional[User]: ...       # same as User | None
+Mode = Literal["train", "eval"]
+
+class Predictor(Protocol):        # structural typing: any class with .predict fits
+    def predict(self, X) -&gt; list[float]: ...</code></pre>
+    <div class="callout warn"><span class="label">Key fact</span><p>Type hints are <b>not enforced at run time</b>. <code>top_k("oops")</code> runs fine until it crashes inside. mypy/pyright check them statically; <b>Pydantic</b> enforces them at run time.</p></div>
+
+    <div class="callout tip"><span class="label">Analogy</span><p>Pydantic is the <b>airport security check</b> for data entering your app: it checks every field, converts what it safely can (<code>"42"</code> → <code>42</code>), and rejects the rest with a clear error.</p></div>
+<pre><code class="language-python">from pydantic import BaseModel, Field, field_validator, ValidationError
+
+class Request(BaseModel):
+    user_id: int
+    query: str = Field(min_length=1, max_length=2000)
+    top_k: int = Field(default=5, ge=1, le=50)
+    filters: dict[str, str] = {}             # safe: pydantic copies defaults
+
+    @field_validator("query")
+    @classmethod
+    def no_blank(cls, v: str) -&gt; str:
+        if not v.strip(): raise ValueError("query is blank")
+        return v.strip()
+
+r = Request.model_validate({"user_id": "42", "query": " hi "})   # "42" coerced to 42
+r.model_dump()          # → dict       r.model_dump_json() → JSON string
+Request.model_json_schema()   # JSON Schema: used by FastAPI docs and LLM tool calling
+
+try: Request(user_id="abc", query="")
+except ValidationError as e: print(e.errors())   # every problem listed at once
+
+from pydantic_settings import BaseSettings        # v2: separate package
+class Settings(BaseSettings):
+    openai_api_key: str          # read from env var OPENAI_API_KEY / .env
+    debug: bool = False</code></pre>
+
+    <div class="table-wrap"><table>
+      <thead><tr><th></th><th>dataclass</th><th>Pydantic BaseModel</th></tr></thead>
+      <tbody>
+        <tr><td>Validation</td><td>❌ none</td><td>✅ types, constraints, custom validators</td></tr>
+        <tr><td>Type coercion</td><td>❌</td><td>✅ (or <code>strict=True</code> to turn off)</td></tr>
+        <tr><td>JSON in/out, schema</td><td>manual</td><td>✅ built in</td></tr>
+        <tr><td>Speed</td><td>Fastest (plain Python)</td><td>Fast (Rust core in v2)</td></tr>
+        <tr><td>Use for</td><td>Internal data you trust</td><td>Boundaries: API input, config, LLM structured output</td></tr>
+      </tbody>
+    </table></div>
+    <p><b>v1 → v2 renames:</b> <code>.dict()</code> → <code>.model_dump()</code>, <code>.parse_obj()</code> → <code>.model_validate()</code>, <code>@validator</code> → <code>@field_validator</code>, <code>class Config</code> → <code>model_config = ConfigDict(...)</code>, <code>BaseSettings</code> → <code>pydantic-settings</code>.</p>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>24. PEP 8: top 10 rules</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>#</th><th>Rule</th><th>✅ Good</th><th>❌ Bad</th></tr></thead>
+      <tbody>
+        <tr><td>1</td><td>4 spaces per indent, never tabs</td><td><code>␣␣␣␣return x</code></td><td><code>⇥return x</code></td></tr>
+        <tr><td>2</td><td>Line length 79 (teams often use 88–100)</td><td>wrap inside brackets</td><td>backslash continuations</td></tr>
+        <tr><td>3</td><td>Names: <code>snake_case</code> functions/vars, <code>PascalCase</code> classes, <code>UPPER_CASE</code> constants</td><td><code>def load_data</code>, <code>class DataLoader</code>, <code>MAX_RETRIES</code></td><td><code>def LoadData</code>, <code>class data_loader</code></td></tr>
+        <tr><td>4</td><td>Imports at top, one per line, grouped: stdlib → third-party → local</td><td><code>import os</code><br><code>import numpy as np</code><br><code>from .utils import x</code></td><td><code>import os, sys</code>, <code>from x import *</code></td></tr>
+        <tr><td>5</td><td>Blank lines: 2 around top-level defs/classes, 1 between methods</td><td></td><td>everything crammed together</td></tr>
+        <tr><td>6</td><td>Spaces around operators and after commas, none inside brackets</td><td><code>x = f(a, b[1])</code></td><td><code>x=f( a,b [1] )</code></td></tr>
+        <tr><td>7</td><td>Compare to None with <code>is</code></td><td><code>if x is None</code></td><td><code>if x == None</code></td></tr>
+        <tr><td>8</td><td>Use truthiness for empty checks</td><td><code>if not items:</code></td><td><code>if len(items) == 0:</code></td></tr>
+        <tr><td>9</td><td>Catch specific exceptions, never bare <code>except:</code></td><td><code>except KeyError:</code></td><td><code>except:</code></td></tr>
+        <tr><td>10</td><td>Docstrings for public modules, classes, functions; <code>isinstance</code> not <code>type() ==</code></td><td><code>"""Return top-k ids."""</code></td><td>no docs, <code>type(x) == list</code></td></tr>
+      </tbody>
+    </table></div>
+    <div class="callout say"><span class="label">Say this</span><p>"We don't argue about style in reviews: ruff formats and lints in pre-commit and CI, so PEP 8 is enforced automatically."</p></div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>25. Testing with pytest</h2>
+<pre><code class="language-python">import pytest
+from my_project.features import normalize
+
+@pytest.fixture
+def sample_df():                          # reusable setup, injected by name
+    return pd.DataFrame({"x": [1, 2, 3]})
+
+def test_normalize_range(sample_df):
+    out = normalize(sample_df["x"])
+    assert out.min() == 0 and out.max() == 1
+
+@pytest.mark.parametrize("raw, expected", [("1", 1), (" 2 ", 2), ("3.0", 3)])
+def test_parse(raw, expected):            # one test, many cases
+    assert parse_int(raw) == expected
+
+def test_bad_input():
+    with pytest.raises(ValueError, match="blank"):
+        parse_int("")
+
+def test_llm_call(mocker):                # pytest-mock: no real API calls in unit tests
+    mocker.patch("my_project.llm.client.generate", return_value="ok")
+    assert summarize("text") == "ok"</code></pre>
+    <div class="grid">
+      <div class="card"><h4>🔺 Test pyramid</h4><p>Many fast <b>unit</b> tests → fewer <b>integration</b> tests → a few <b>end-to-end</b> tests.</p></div>
+      <div class="card"><h4>🧪 For data/ML code</h4><p>Test shapes, dtypes, no NaNs, value ranges, deterministic seeds; schema checks with pandera or Great Expectations.</p></div>
+      <div class="card"><h4>📏 Coverage</h4><p><code>pytest --cov=src</code>. Aim for the critical logic, not a number.</p></div>
+    </div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>26. Modern syntax worth knowing</h2>
+<pre><code class="language-python">if (n := len(data)) &gt; 10: print(n)          # walrus: assign inside an expression (3.8)
+
+match event:                                 # structural pattern matching (3.10)
+    case {"type": "click", "x": x, "y": y}: handle(x, y)
+    case [first, *rest]: ...
+    case _: ...
+
+def f(*args, **kwargs): g(*args, **kwargs)   # unpack into calls
+merged = {**a, **b};  combined = [*l1, *l2]
+type Vector = list[float]                     # type alias statement (3.12)</code></pre>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>27. "What's the output?" traps</h2>
+    <details class="qa"><summary><code>print(0.1 + 0.2 == 0.3)</code></summary><div class="answer"><p><b>False.</b> Floats are binary fractions; 0.1 can't be stored exactly. Use <code>math.isclose()</code> or <code>decimal.Decimal</code> for money.</p></div></details>
+    <details class="qa"><summary><code>round(2.5), round(3.5)</code></summary><div class="answer"><p><b>2, 4.</b> Python uses banker's rounding (round half to even) to avoid bias.</p></div></details>
+    <details class="qa"><summary><code>a = [1, 2, 3]; b = a; b += [4]; print(a)</code></summary><div class="answer"><p><b>[1, 2, 3, 4].</b> <code>+=</code> on a list mutates in place, and <code>a</code>, <code>b</code> are the same object. With <code>b = b + [4]</code>, <code>a</code> would be unchanged (new list).</p></div></details>
+    <details class="qa"><summary><code>[lambda: i for i in range(3)]</code>, then call each</summary><div class="answer"><p><b>[2, 2, 2].</b> Late binding: each lambda reads <code>i</code> when called, after the loop ended. Fix: <code>lambda i=i: i</code>.</p></div></details>
+    <details class="qa"><summary><code>def f(x=[]): x.append(1); return x</code>, called twice</summary><div class="answer"><p><b>[1], then [1, 1].</b> Default values are evaluated once when <code>def</code> runs.</p></div></details>
+    <details class="qa"><summary><code>{1: 'a', True: 'b', 1.0: 'c'}</code></summary><div class="answer"><p><b>{1: 'c'}.</b> <code>1 == True == 1.0</code> with equal hashes → same key. The first key object is kept, the last value wins.</p></div></details>
+    <details class="qa"><summary><code>t = ([1],); t[0] += [2]</code></summary><div class="answer"><p><b>TypeError, but <code>t</code> becomes <code>([1, 2],)</code>.</b> The list is extended in place first, then assigning back into the tuple fails.</p></div></details>
+    <details class="qa"><summary><code>[[0] * 3] * 3</code>, then <code>grid[0][0] = 1</code></summary><div class="answer"><p><b>[[1,0,0],[1,0,0],[1,0,0]].</b> Three references to one inner list. Use a comprehension.</p></div></details>
+    <details class="qa"><summary><code>x = 10; def f(): print(x); x = 5</code> then <code>f()</code></summary><div class="answer"><p><b>UnboundLocalError.</b> Because <code>x</code> is assigned inside <code>f</code>, it's local for the whole function, and it's read before assignment.</p></div></details>
+    <details class="qa"><summary><code>try: return 1 finally: return 2</code></summary><div class="answer"><p><b>2.</b> <code>finally</code> runs last and its <code>return</code> overrides. Newer Pythons warn about returning from <code>finally</code>.</p></div></details>
+    <details class="qa"><summary><code>"abc" * 2, [0] * 2, "5" + 5</code></summary><div class="answer"><p><b>'abcabc', [0, 0], TypeError.</b> Python is strongly typed: no implicit str ↔ int conversion.</p></div></details>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>28. Interview Q&amp;A</h2>
+    <details class="qa"><summary>What is the difference between a list and a tuple at the machine level?</summary><div class="answer">
+      <p>A <b>list</b> holds a pointer to a separate, resizable array of object pointers, with <b>extra capacity</b> so appends are amortized O(1). A <b>tuple</b> stores its pointers <b>inline</b> in a fixed-size block, with no spare room. So tuples are smaller (64 vs 88 bytes for 3 items), faster to create (constants are folded at compile time), immutable and hashable when their items are. Both give O(1) indexing.</p></div></details>
+    <details class="qa"><summary>How does a Python dict work? Why is lookup O(1)?</summary><div class="answer">
+      <p>It's a hash table. <code>hash(key)</code> is masked to a slot index, so it jumps straight to the right place. Collisions are resolved by <b>open addressing</b> (probing other slots). Since 3.6 it's a compact layout: a sparse index table plus a dense entries array in insertion order (guaranteed from 3.7). It resizes at ~2/3 load, so inserts stay amortized O(1). Worst case with many collisions is O(n).</p></div></details>
+    <details class="qa"><summary>Why must dict keys be immutable? Can a tuple be a key?</summary><div class="answer">
+      <p>The slot depends on the hash. If a key could change, its hash would change, and the entry could never be found again. A tuple can be a key <b>only if all its items are hashable</b>: <code>(1, 2)</code> yes, <code>(1, [2])</code> no.</p></div></details>
+    <details class="qa"><summary>Shallow vs deep copy?</summary><div class="answer">
+      <p>Shallow copy makes a new outer container but shares the inner objects. Deep copy recursively copies everything (and handles cycles with a memo dict). Use deep copy when nested mutable objects must be independent, e.g. copying a config dict before modifying nested settings.</p></div></details>
+    <details class="qa"><summary>What is the GIL and how do you work around it?</summary><div class="answer">
+      <p>A mutex in CPython letting only one thread execute bytecode at a time, because reference counting isn't thread-safe. Workarounds: multiprocessing for CPU-bound work, asyncio/threads for I/O-bound work (the GIL is released while waiting), C extensions like NumPy that release the GIL, or the optional free-threaded build in 3.13+.</p></div></details>
+    <details class="qa"><summary>Generator vs list comprehension: when to use which?</summary><div class="answer">
+      <p>List comprehension builds everything in memory and can be reused and indexed. Generator expression yields lazily, uses constant memory, works for huge or infinite streams, but can be iterated only once. I use generators for file and data pipelines and when the result is consumed once by <code>sum</code>, <code>any</code>, or a loop.</p></div></details>
+    <details class="qa"><summary>Explain decorators. Write one that logs execution time.</summary><div class="answer">
+      <p>A decorator is a function that takes a function and returns a new function that wraps it. <code>@d</code> above <code>def f</code> means <code>f = d(f)</code>. See the <code>timer</code> example in section 13. Always use <code>functools.wraps</code>.</p></div></details>
+    <details class="qa"><summary>classmethod vs staticmethod vs instance method?</summary><div class="answer">
+      <p>Instance methods receive <code>self</code> and work on one object. Class methods receive <code>cls</code>, used for alternative constructors like <code>from_csv</code> that also work for subclasses. Static methods receive nothing; they're plain functions grouped in the class namespace.</p></div></details>
+    <details class="qa"><summary>What is MRO? How does <code>super()</code> work with multiple inheritance?</summary><div class="answer">
+      <p>Method Resolution Order: the order Python searches classes for an attribute, computed by C3 linearization (children before parents, left-to-right order kept, each class once). <code>super()</code> calls the <b>next class in the MRO</b> of the instance, not necessarily the direct parent, so in a diamond every class's method runs exactly once if each one calls <code>super()</code>.</p></div></details>
+    <details class="qa"><summary><code>__str__</code> vs <code>__repr__</code>?</summary><div class="answer">
+      <p><code>__repr__</code> is for developers: unambiguous, ideally valid code (<code>Point(x=1, y=2)</code>). <code>__str__</code> is for end users. If only <code>__repr__</code> is defined, <code>str()</code> falls back to it, so define <code>__repr__</code> first.</p></div></details>
+    <details class="qa"><summary><code>is</code> vs <code>==</code>?</summary><div class="answer">
+      <p><code>==</code> calls <code>__eq__</code> (value equality). <code>is</code> compares identity (same object, same <code>id</code>). Use <code>is</code> only for singletons: <code>None</code>, <code>True</code>, <code>False</code>, sentinels.</p></div></details>
+    <details class="qa"><summary>How does Python manage memory?</summary><div class="answer">
+      <p>Private heap managed by CPython. Reference counting frees objects immediately when their count hits zero; a generational cyclic garbage collector cleans up reference cycles; pymalloc serves small objects from pools. Developers influence it via <code>del</code>, <code>weakref</code>, <code>__slots__</code>, generators and profiling with <code>tracemalloc</code>.</p></div></details>
+    <details class="qa"><summary>Module vs package vs library?</summary><div class="answer">
+      <p>Module = one <code>.py</code> file. Package = a directory of modules (with <code>__init__.py</code>, or a namespace package without one). Library = a distributable collection of packages installed with pip. <code>if __name__ == "__main__":</code> runs code only when the file is executed directly.</p></div></details>
+    <details class="qa"><summary>How do you handle errors in a production pipeline?<span class="tag senior">senior</span></summary><div class="answer">
+      <p>Catch specific exceptions at the boundary where I can act; define custom exception classes per failure type; chain with <code>raise ... from e</code> to keep the root cause; log with <code>logger.exception</code> and context (ids, step); use <code>finally</code> / context managers for cleanup; retry only transient errors with backoff; validate input up front with Pydantic so bad data fails fast with clear messages.</p></div></details>
+    <details class="qa"><summary>Your Python script is slow. What do you do?<span class="tag senior">senior</span></summary><div class="answer">
+      <p>Profile first with cProfile and line_profiler to find the hotspot. Then in order: fix the algorithm or data structure (list → set/dict), vectorise with NumPy/pandas, use built-ins and comprehensions, cache repeated work, cut memory with generators and smaller dtypes, then parallelise (processes for CPU, asyncio for I/O) or compile hot loops with Numba/Cython. Re-measure after each change.</p></div></details>
+    <details class="qa"><summary>When would you use Pydantic over a dataclass?</summary><div class="answer">
+      <p>At trust boundaries: API requests, config from environment, LLM structured output, file ingestion. Pydantic validates, coerces and serialises with clear errors and a JSON Schema. Inside the app, for data I already trust, a dataclass is lighter and faster.</p></div></details>
+    <details class="qa"><summary>Is Python pass-by-value or pass-by-reference?</summary><div class="answer">
+      <p>Neither exactly: <b>pass-by-object-reference</b> ("pass by assignment"). The function gets a new label pointing at the same object. Mutating a mutable argument (<code>lst.append</code>) is visible to the caller; rebinding the parameter (<code>lst = []</code>) is not.</p></div></details>
+    <details class="qa"><summary>What are <code>*args</code> and <code>**kwargs</code>?</summary><div class="answer">
+      <p><code>*args</code> collects extra positional arguments into a tuple; <code>**kwargs</code> collects extra keyword arguments into a dict. At a call site, <code>*</code> and <code>**</code> unpack a sequence or dict into arguments. Common in decorators and wrapper functions to forward everything.</p></div></details>
+  </section>
+</main>
+</div>
+<script src="assets/glossary.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

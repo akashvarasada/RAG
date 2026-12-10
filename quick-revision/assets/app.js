@@ -13,6 +13,8 @@
     ["10-gcp-rag-agent-architecture.html", "10. GCP RAG & Agent Architecture"],
     ["11-rag-agent-evaluation.html", "11. Evaluating RAG & Agents"],
     ["12-cache-invalidation-freshness.html", "12. Keeping RAG Answers Fresh"],
+    ["13-python-fundamentals-core.html", "13. Python Fundamentals: Core, Internals & OOP"],
+    ["14-python-data-ml-sql.html", "14. Python for Data & ML + SQL"],
   ];
 
   // ---- theme ----

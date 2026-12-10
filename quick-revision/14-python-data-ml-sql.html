@@ -1,0 +1,633 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>14. Python for Data &amp; ML + SQL — Quick Revision</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-title="14. Python for Data & ML + SQL">
+<div class="layout">
+<aside class="sidebar"></aside>
+<main>
+  <h1>Python for Data &amp; ML + SQL</h1>
+  <p class="subtitle">The data-science half of the Python round: why NumPy is fast, how a pandas DataFrame is stored, the 10 pandas functions you use daily, how to make pandas fast, tensors, PyTorch vs Keras vs TensorFlow, and the SQL patterns every data interview asks. Pictures first, words second.</p>
+
+  <div class="tldr">
+    <h3>TL;DR — 60-second recap</h3>
+    <ul>
+      <li><b>NumPy array</b> = one contiguous block of same-type numbers. A Python list = scattered pointers to objects. Vectorised maths runs in C → 10–100× faster.</li>
+      <li><b>Broadcasting</b> stretches smaller arrays to match shapes without copying. <b>axis=0</b> goes down the rows, <b>axis=1</b> across the columns.</li>
+      <li><b>DataFrame</b> = a dict of columns, each column a NumPy-backed array, plus a row <b>Index</b>. Column-wise is fast; row-by-row (<code>iterrows</code>, appending rows) is slow.</li>
+      <li><b>loc</b> = by label, <b>iloc</b> = by position. <b>groupby</b> = split → apply → combine. <b>merge</b> = SQL join.</li>
+      <li><b>Tensor</b> = NumPy array that can live on a GPU and track gradients (autograd).</li>
+      <li><b>PyTorch</b> = research and LLM default, Pythonic. <b>TensorFlow</b> = production/mobile ecosystem. <b>Keras</b> = high-level API on top (Keras 3 runs on TF, PyTorch or JAX).</li>
+      <li><b>SQL</b> runs FROM → WHERE → GROUP BY → HAVING → SELECT → ORDER BY → LIMIT. Window functions keep every row; GROUP BY collapses rows.</li>
+    </ul>
+  </div>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>1. Why NumPy is fast: list vs ndarray</h2>
+    <div class="callout tip"><span class="label">Analogy</span><p>A Python <b>list</b> is a <b>contact list</b>: each entry is an address, and you must travel to each house to read the number. A NumPy <b>array</b> is an <b>egg tray</b>: same-sized slots side by side. The CPU can grab whole rows of eggs at once (SIMD, cache-friendly), and the loop runs in C, not Python.</p></div>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 1000 250" role="img" aria-label="A Python list holds pointers to separate int objects scattered in memory, each about 28 bytes. A NumPy array holds raw 8-byte numbers side by side in one block.">
+        <defs><marker id="arrow-np" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+        <text class="zt" x="15" y="22">Python list [1, 2, 3, 4]</text>
+        <g class="node c-serve"><rect x="15" y="35" width="70" height="40" rx="5"/><text class="t" x="50" y="60" text-anchor="middle">ptr</text></g>
+        <g class="node c-serve"><rect x="88" y="35" width="70" height="40" rx="5"/><text class="t" x="123" y="60" text-anchor="middle">ptr</text></g>
+        <g class="node c-serve"><rect x="161" y="35" width="70" height="40" rx="5"/><text class="t" x="196" y="60" text-anchor="middle">ptr</text></g>
+        <g class="node c-serve"><rect x="234" y="35" width="70" height="40" rx="5"/><text class="t" x="269" y="60" text-anchor="middle">ptr</text></g>
+        <g class="node c-ingest"><rect x="20" y="150" width="90" height="50" rx="6"/><text class="t" x="65" y="172" text-anchor="middle">int obj</text><text class="ts" x="65" y="190" text-anchor="middle">type, refcount, 1</text></g>
+        <g class="node c-ingest"><rect x="150" y="185" width="90" height="50" rx="6"/><text class="t" x="195" y="207" text-anchor="middle">int obj</text><text class="ts" x="195" y="225" text-anchor="middle">… 2</text></g>
+        <g class="node c-ingest"><rect x="280" y="140" width="90" height="50" rx="6"/><text class="t" x="325" y="162" text-anchor="middle">int obj</text><text class="ts" x="325" y="180" text-anchor="middle">… 3</text></g>
+        <g class="node c-ingest"><rect x="400" y="180" width="90" height="50" rx="6"/><text class="t" x="445" y="202" text-anchor="middle">int obj</text><text class="ts" x="445" y="220" text-anchor="middle">… 4</text></g>
+        <path class="edge" d="M50 75 L60 150" marker-end="url(#arrow-np)"/>
+        <path class="edge" d="M123 75 L190 185" marker-end="url(#arrow-np)"/>
+        <path class="edge" d="M196 75 L315 140" marker-end="url(#arrow-np)"/>
+        <path class="edge" d="M269 75 L440 180" marker-end="url(#arrow-np)"/>
+        <text class="el" x="330" y="100">8 B pointer + ~28 B object each,</text>
+        <text class="el" x="330" y="116">scattered → cache misses,</text>
+        <text class="el" x="330" y="132">type-checked one by one in Python</text>
+
+        <text class="zt" x="560" y="22">np.array([1, 2, 3, 4], dtype=int64)</text>
+        <g class="node c-serve"><rect x="560" y="35" width="420" height="75" rx="8"/><text class="t" x="770" y="60" text-anchor="middle">header: dtype=int64 · shape=(4,) · strides=(8,)</text><text class="ts" x="770" y="82" text-anchor="middle">ndim, data pointer, flags (C/F order, writeable)</text></g>
+        <g class="node c-store"><rect x="560" y="150" width="105" height="50" rx="0"/><text class="t" x="612" y="181" text-anchor="middle">1</text></g>
+        <g class="node c-store"><rect x="665" y="150" width="105" height="50" rx="0"/><text class="t" x="717" y="181" text-anchor="middle">2</text></g>
+        <g class="node c-store"><rect x="770" y="150" width="105" height="50" rx="0"/><text class="t" x="822" y="181" text-anchor="middle">3</text></g>
+        <g class="node c-store"><rect x="875" y="150" width="105" height="50" rx="0"/><text class="t" x="927" y="181" text-anchor="middle">4</text></g>
+        <path class="edge" d="M612 110 L612 150" marker-end="url(#arrow-np)"/>
+        <text class="el" x="560" y="225">one contiguous block · 8 B per number · one type</text>
+        <text class="el" x="560" y="242">→ the loop runs in C / SIMD, no per-item Python overhead</text>
+      </svg>
+      <figcaption>Figure 1. Same four numbers: ~4× less memory and a C loop instead of a Python loop.</figcaption>
+    </figure>
+
+<pre><code class="language-python">import numpy as np
+L = list(range(1_000_000));  A = np.arange(1_000_000)
+[x * 2 for x in L]     # ~40 ms   (Python loop, one object at a time)
+A * 2                  # ~1 ms    (vectorised: one C loop)</code></pre>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>2. NumPy fundamentals</h2>
+    <div class="grid">
+      <div class="card"><h4>shape</h4><p>Size along each axis: <code>(3, 4)</code> = 3 rows × 4 cols.</p></div>
+      <div class="card"><h4>ndim</h4><p>Number of axes: vector 1, matrix 2, image batch 4.</p></div>
+      <div class="card"><h4>dtype</h4><p>One type for all: <code>int64</code>, <code>float32</code>, <code>bool</code>. Mixed input gets upcast.</p></div>
+      <div class="card"><h4>strides</h4><p>Bytes to jump to the next item on each axis. Lets reshape/transpose be free (no copy).</p></div>
+    </div>
+<pre><code class="language-python">a = np.array([[1, 2, 3], [4, 5, 6]])     # shape (2, 3)
+np.zeros((2, 3)); np.ones(5); np.arange(0, 10, 2); np.linspace(0, 1, 5); np.random.default_rng(42).normal(size=3)
+
+a[0, 1]          # 2           single element
+a[:, 1]          # [2, 5]      whole column
+a[a &gt; 3]         # [4, 5, 6]   boolean mask
+a[[0, 1], [2, 0]]  # [3, 4]    fancy indexing (picks (0,2) and (1,0))
+
+a.reshape(3, 2); a.T; a.ravel()          # shape tricks
+np.concatenate([a, a], axis=0); np.vstack(...); np.hstack(...)
+np.where(a &gt; 3, 1, 0)                    # vectorised if/else
+a @ a.T                                  # matrix multiply (2×3 · 3×2 = 2×2)</code></pre>
+
+    <h3>axis: the most confused word</h3>
+    <figure class="diagram">
+      <svg viewBox="0 0 1000 200" role="img" aria-label="A 2 by 3 matrix. sum along axis 0 collapses the rows and gives one value per column: 5, 7, 9. sum along axis 1 collapses the columns and gives one value per row: 6, 15.">
+        <defs><marker id="arrow-ax" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+        <g class="node c-store"><rect x="300" y="30" width="70" height="45" rx="0"/><text class="t" x="335" y="58" text-anchor="middle">1</text></g>
+        <g class="node c-store"><rect x="370" y="30" width="70" height="45" rx="0"/><text class="t" x="405" y="58" text-anchor="middle">2</text></g>
+        <g class="node c-store"><rect x="440" y="30" width="70" height="45" rx="0"/><text class="t" x="475" y="58" text-anchor="middle">3</text></g>
+        <g class="node c-store"><rect x="300" y="75" width="70" height="45" rx="0"/><text class="t" x="335" y="103" text-anchor="middle">4</text></g>
+        <g class="node c-store"><rect x="370" y="75" width="70" height="45" rx="0"/><text class="t" x="405" y="103" text-anchor="middle">5</text></g>
+        <g class="node c-store"><rect x="440" y="75" width="70" height="45" rx="0"/><text class="t" x="475" y="103" text-anchor="middle">6</text></g>
+        <path class="edge" d="M280 30 L280 120" marker-end="url(#arrow-ax)"/>
+        <text class="el" x="140" y="70">axis=0 ↓ (down rows)</text>
+        <text class="el" x="140" y="88">"collapse the rows"</text>
+        <g class="node c-serve"><rect x="300" y="140" width="210" height="40" rx="6"/><text class="t" x="405" y="165" text-anchor="middle">sum(axis=0) → [5, 7, 9]</text></g>
+        <path class="edge" d="M300 20 L510 20" marker-end="url(#arrow-ax)"/>
+        <text class="el" x="350" y="14">axis=1 → (across columns)</text>
+        <g class="node c-ai"><rect x="560" y="52" width="230" height="45" rx="6"/><text class="t" x="675" y="80" text-anchor="middle">sum(axis=1) → [6, 15]</text></g>
+        <text class="el" x="560" y="130">Rule: the axis you name is the</text>
+        <text class="el" x="560" y="148">one that DISAPPEARS. (2,3) → axis=0 → (3,)</text>
+        <text class="el" x="560" y="166">pandas: df.mean(axis=0) = per column (default)</text>
+      </svg>
+      <figcaption>Figure 2. Same rule in NumPy, pandas and PyTorch (<code>dim=</code>).</figcaption>
+    </figure>
+
+    <h3>Broadcasting</h3>
+    <div class="callout tip"><span class="label">Analogy</span><p>Adding one number to a whole column in Excel: you don't type it in every cell, Excel "stretches" it. NumPy does the same, without actually copying memory.</p></div>
+    <div class="flow">Compare shapes from the RIGHT. Two dims are compatible if they're equal or one of them is 1.
+
+   A: (3, 4)        A: (3, 1)        A: (3, 4)
+   B:    (4,)       B: (1, 4)        B: (3,)
+   → (3, 4) ✅      → (3, 4) ✅      → 4 vs 3 ❌ ValueError  (fix: B[:, None] → (3, 1))</div>
+<pre><code class="language-python">X = np.random.rand(1000, 5)            # 1000 rows, 5 features
+X_std = (X - X.mean(axis=0)) / X.std(axis=0)   # (1000,5) - (5,) → broadcast per column ✅</code></pre>
+
+    <h3>View vs copy</h3>
+    <div class="grid">
+      <div class="card"><h4>👁️ View (shares memory)</h4><p>Slicing <code>a[1:3]</code>, <code>reshape</code>, <code>.T</code>. Changing the view changes the original.</p></div>
+      <div class="card"><h4>📄 Copy (new memory)</h4><p>Boolean mask <code>a[a&gt;0]</code>, fancy indexing <code>a[[0,2]]</code>, <code>.copy()</code>, most arithmetic.</p></div>
+    </div>
+<pre><code class="language-python">b = a[0, :]; b[0] = 99      # a[0, 0] is now 99!
+np.shares_memory(a, b)      # True</code></pre>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>3. pandas DataFrame internals</h2>
+    <div class="callout tip"><span class="label">Analogy</span><p>A DataFrame is a <b>filing cabinet</b>: each <b>drawer is a column</b> (one data type, stored as one NumPy-style array), the <b>labels on the drawers</b> are the column index, and the <b>row numbers on the folders</b> are the row Index. Pulling out a whole drawer (a column) is quick; collecting folder #7 from every drawer (a row) means opening every drawer.</p></div>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 1000 290" role="img" aria-label="A DataFrame has a column index (name, age, city), a row Index (101, 102, 103), and stores each column as a typed array. Numeric columns of the same dtype can be grouped into a 2D block.">
+        <defs><marker id="arrow-df" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+        <text class="zt" x="170" y="22">columns (dict-like Index) → df["age"]</text>
+        <g class="node c-ai"><rect x="170" y="32" width="130" height="36" rx="6"/><text class="t" x="235" y="55" text-anchor="middle">"name"</text></g>
+        <g class="node c-ai"><rect x="305" y="32" width="130" height="36" rx="6"/><text class="t" x="370" y="55" text-anchor="middle">"age"</text></g>
+        <g class="node c-ai"><rect x="440" y="32" width="130" height="36" rx="6"/><text class="t" x="505" y="55" text-anchor="middle">"score"</text></g>
+        <text class="zt" x="15" y="90">row Index</text>
+        <g class="node c-serve"><rect x="40" y="100" width="110" height="40" rx="6"/><text class="t" x="95" y="125" text-anchor="middle">101</text></g>
+        <g class="node c-serve"><rect x="40" y="145" width="110" height="40" rx="6"/><text class="t" x="95" y="170" text-anchor="middle">102</text></g>
+        <g class="node c-serve"><rect x="40" y="190" width="110" height="40" rx="6"/><text class="t" x="95" y="215" text-anchor="middle">103</text></g>
+        <g class="node c-store"><rect x="170" y="100" width="130" height="130" rx="6"/><text class="t" x="235" y="125" text-anchor="middle">"Ann"</text><text class="t" x="235" y="170" text-anchor="middle">"Bob"</text><text class="t" x="235" y="215" text-anchor="middle">"Cid"</text></g>
+        <g class="node c-ingest"><rect x="305" y="100" width="130" height="130" rx="6"/><text class="t" x="370" y="125" text-anchor="middle">31</text><text class="t" x="370" y="170" text-anchor="middle">27</text><text class="t" x="370" y="215" text-anchor="middle">45</text></g>
+        <g class="node c-ingest"><rect x="440" y="100" width="130" height="130" rx="6"/><text class="t" x="505" y="125" text-anchor="middle">0.91</text><text class="t" x="505" y="170" text-anchor="middle">0.77</text><text class="t" x="505" y="215" text-anchor="middle">0.85</text></g>
+        <text class="el" x="180" y="252">dtype: str</text>
+        <text class="el" x="315" y="252">dtype: int64</text>
+        <text class="el" x="450" y="252">dtype: float64</text>
+        <text class="el" x="170" y="275">each column = 1 contiguous typed array (a Series)</text>
+        <g class="node c-obs"><rect x="620" y="32" width="365" height="235" rx="8"/>
+          <text class="t" x="635" y="60">✅ fast: whole-column maths</text>
+          <text class="ts" x="635" y="78">df["age"] * 2 → one C loop over one array</text>
+          <text class="t" x="635" y="110">❌ slow: row by row</text>
+          <text class="ts" x="635" y="128">iterrows() builds a new Series per row,</text>
+          <text class="ts" x="635" y="144">boxing every value into a Python object</text>
+          <text class="t" x="635" y="176">❌ slow: appending rows in a loop</text>
+          <text class="ts" x="635" y="194">each concat copies ALL columns → O(n²)</text>
+          <text class="t" x="635" y="226">Index = hash table on labels</text>
+          <text class="ts" x="635" y="244">df.loc[102] → O(1) lookup, aligns on joins</text>
+        </g>
+      </svg>
+      <figcaption>Figure 3. Columnar storage: great for analytics, bad for row-at-a-time loops.</figcaption>
+    </figure>
+
+    <div class="table-wrap"><table>
+      <thead><tr><th></th><th>list</th><th>tuple</th><th>set</th><th>dict</th><th>NumPy array</th><th>Series</th><th>DataFrame</th></tr></thead>
+      <tbody>
+        <tr><td><b>Storage</b></td><td>pointers</td><td>pointers, fixed</td><td>hash table</td><td>hash table</td><td>raw typed block</td><td>typed array + Index</td><td>dict of typed columns + Index</td></tr>
+        <tr><td><b>Types</b></td><td>mixed</td><td>mixed</td><td>hashable</td><td>any values</td><td>one dtype</td><td>one dtype</td><td>one dtype per column</td></tr>
+        <tr><td><b>Access by</b></td><td>position</td><td>position</td><td>membership</td><td>key</td><td>position, slices, masks</td><td>label + position</td><td>row label/pos + column</td></tr>
+        <tr><td><b>Vectorised maths</b></td><td>❌</td><td>❌</td><td>❌</td><td>❌</td><td>✅</td><td>✅</td><td>✅</td></tr>
+        <tr><td><b>Auto-alignment on labels</b></td><td>❌</td><td>❌</td><td>❌</td><td>❌</td><td>❌</td><td>✅</td><td>✅</td></tr>
+        <tr><td><b>Missing values</b></td><td>None</td><td>None</td><td>None</td><td>None</td><td>np.nan (float only)</td><td>NaN / pd.NA</td><td>NaN / pd.NA</td></tr>
+        <tr><td><b>Best at</b></td><td>general collection</td><td>records, keys</td><td>uniqueness</td><td>lookup</td><td>numeric maths</td><td>one labelled column</td><td>tabular analysis</td></tr>
+      </tbody>
+    </table></div>
+
+<pre><code class="language-python">s1 = pd.Series([1, 2], index=["a", "b"])
+s2 = pd.Series([10, 20], index=["b", "c"])
+s1 + s2      # a NaN, b 12, c NaN   ← aligned by label, not position!</code></pre>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>4. Selecting data: loc, iloc, masks</h2>
+    <div class="grid">
+      <div class="card"><h4>🏷️ <code>loc</code> = labels</h4><p>Row and column <b>names</b>. Slice end is <b>included</b>.</p><pre><code class="language-python">df.loc[101:103, ["name", "age"]]
+df.loc[df.age &gt; 30, "score"]</code></pre></div>
+      <div class="card"><h4>🔢 <code>iloc</code> = positions</h4><p>Integer <b>positions</b> like a list. Slice end is <b>excluded</b>.</p><pre><code class="language-python">df.iloc[0:2, 1:3]
+df.iloc[-1]</code></pre></div>
+    </div>
+<pre><code class="language-python">df[(df.age &gt; 30) &amp; (df.city == "Pune")]     # use &amp; | ~ and brackets, NOT and/or
+df.query("age &gt; 30 and city == 'Pune'")       # same, more readable
+df[df.city.isin(["Pune", "Delhi"])]
+df.at[101, "age"]                                # fastest single value by label
+
+df.loc[df.age &gt; 30, "flag"] = 1                 # ✅ one step: select + assign
+df[df.age &gt; 30]["flag"] = 1                      # ❌ chained assignment: modifies a temporary copy</code></pre>
+    <div class="callout warn"><span class="label">Copy-on-Write (pandas 3.0)</span><p>pandas 3.0 makes <b>Copy-on-Write</b> the default: every selection behaves like a copy, so chained assignment never changes the original (and <code>SettingWithCopyWarning</code> is gone). Always write with a single <code>.loc[rows, cols] = value</code>.</p></div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>5. pandas top 10 functions</h2>
+    <div class="grid">
+      <div class="card"><h4>1. <code>read_csv</code> / <code>read_parquet</code></h4><pre><code class="language-python">df = pd.read_csv("x.csv", usecols=["a","b"],
+     dtype={"a": "int32"}, parse_dates=["dt"])</code></pre></div>
+      <div class="card"><h4>2. <code>head / info / describe</code></h4><p>First look: rows, dtypes, null counts, memory, stats.</p><pre><code class="language-python">df.info(memory_usage="deep"); df.describe()</code></pre></div>
+      <div class="card"><h4>3. <code>loc / iloc</code></h4><p>Select rows and columns by label or position (section 4).</p></div>
+      <div class="card"><h4>4. <code>groupby + agg</code></h4><pre><code class="language-python">df.groupby("city").agg(
+  n=("id", "count"), avg=("score", "mean"))</code></pre></div>
+      <div class="card"><h4>5. <code>merge</code></h4><p>SQL-style join.</p><pre><code class="language-python">orders.merge(users, on="user_id",
+  how="left", validate="m:1")</code></pre></div>
+      <div class="card"><h4>6. <code>concat</code></h4><p>Stack frames vertically or side by side.</p><pre><code class="language-python">pd.concat([jan, feb], ignore_index=True)</code></pre></div>
+      <div class="card"><h4>7. <code>isna / fillna / dropna</code></h4><pre><code class="language-python">df.isna().sum()
+df["age"] = df["age"].fillna(df["age"].median())</code></pre></div>
+      <div class="card"><h4>8. <code>apply / map</code></h4><p>Custom logic per value/row. Last resort: slow (Python loop).</p><pre><code class="language-python">df["tier"] = df["plan"].map({"p": 1, "f": 0})</code></pre></div>
+      <div class="card"><h4>9. <code>pivot_table</code></h4><pre><code class="language-python">df.pivot_table(index="city", columns="month",
+  values="sales", aggfunc="sum", fill_value=0)</code></pre></div>
+      <div class="card"><h4>10. <code>sort_values / value_counts</code></h4><pre><code class="language-python">df.sort_values(["city","score"], ascending=[True,False])
+df["city"].value_counts(normalize=True)</code></pre></div>
+    </div>
+    <p><b>Also used daily:</b> <code>astype</code>, <code>pd.to_datetime</code> + <code>.dt</code>, <code>.str</code> methods, <code>drop_duplicates</code>, <code>rename</code>, <code>assign</code>, <code>melt</code>, <code>explode</code>, <code>rolling</code>, <code>shift</code>, <code>cut</code>/<code>qcut</code>, <code>nunique</code>, <code>transform</code>.</p>
+
+    <h3>groupby = split → apply → combine</h3>
+    <figure class="diagram">
+      <svg viewBox="0 0 1000 220" role="img" aria-label="groupby splits rows by key into groups Pune and Delhi, applies mean to each group, and combines the results into one small table.">
+        <defs><marker id="arrow-gb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+        <g class="node c-user"><rect x="15" y="30" width="200" height="160" rx="8"/><text class="t" x="115" y="55" text-anchor="middle">df</text><text class="ts" x="115" y="80" text-anchor="middle">Pune  · 10</text><text class="ts" x="115" y="100" text-anchor="middle">Delhi · 30</text><text class="ts" x="115" y="120" text-anchor="middle">Pune  · 20</text><text class="ts" x="115" y="140" text-anchor="middle">Delhi · 50</text><text class="ts" x="115" y="160" text-anchor="middle">Pune  · 30</text></g>
+        <text class="zt" x="290" y="22">① split</text>
+        <g class="node c-serve"><rect x="290" y="30" width="190" height="75" rx="8"/><text class="t" x="385" y="55" text-anchor="middle">Pune</text><text class="ts" x="385" y="78" text-anchor="middle">10, 20, 30</text></g>
+        <g class="node c-ai"><rect x="290" y="120" width="190" height="70" rx="8"/><text class="t" x="385" y="145" text-anchor="middle">Delhi</text><text class="ts" x="385" y="168" text-anchor="middle">30, 50</text></g>
+        <text class="zt" x="550" y="22">② apply mean()</text>
+        <g class="node c-serve"><rect x="550" y="45" width="150" height="45" rx="8"/><text class="t" x="625" y="73" text-anchor="middle">20</text></g>
+        <g class="node c-ai"><rect x="550" y="132" width="150" height="45" rx="8"/><text class="t" x="625" y="160" text-anchor="middle">40</text></g>
+        <text class="zt" x="770" y="22">③ combine</text>
+        <g class="node c-store"><rect x="770" y="60" width="210" height="100" rx="8"/><text class="t" x="875" y="88" text-anchor="middle">city · mean</text><text class="ts" x="875" y="112" text-anchor="middle">Delhi · 40</text><text class="ts" x="875" y="132" text-anchor="middle">Pune  · 20</text></g>
+        <path class="edge" d="M215 90 L290 68" marker-end="url(#arrow-gb)"/>
+        <path class="edge" d="M215 130 L290 155" marker-end="url(#arrow-gb)"/>
+        <path class="edge" d="M480 68 L550 68" marker-end="url(#arrow-gb)"/>
+        <path class="edge" d="M480 155 L550 155" marker-end="url(#arrow-gb)"/>
+        <path class="edge" d="M700 68 L770 95" marker-end="url(#arrow-gb)"/>
+        <path class="edge" d="M700 155 L770 125" marker-end="url(#arrow-gb)"/>
+      </svg>
+      <figcaption>Figure 4. <code>agg</code> → one row per group. <code>transform</code> → same length as the input (e.g. each row's group mean). <code>filter</code> → keep or drop whole groups.</figcaption>
+    </figure>
+<pre><code class="language-python">df["city_avg"] = df.groupby("city")["score"].transform("mean")   # broadcast back to every row
+df["rank_in_city"] = df.groupby("city")["score"].rank(ascending=False)</code></pre>
+
+    <h3>merge types (same as SQL joins)</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th><code>how=</code></th><th>Keeps</th><th>Typical use</th></tr></thead>
+      <tbody>
+        <tr><td><code>inner</code> (default)</td><td>Only keys in both</td><td>Orders that have a known customer</td></tr>
+        <tr><td><code>left</code></td><td>All left rows, NaN where no match</td><td>Enrich a fact table with attributes</td></tr>
+        <tr><td><code>right</code></td><td>All right rows</td><td>Rarely; swap and use left</td></tr>
+        <tr><td><code>outer</code></td><td>Everything from both</td><td>Reconciling two sources</td></tr>
+        <tr><td><code>cross</code></td><td>Every pair</td><td>Generating combinations (careful: n × m)</td></tr>
+      </tbody>
+    </table></div>
+    <div class="callout warn"><span class="label">Gotcha</span><p>Duplicate keys on both sides multiply rows (many-to-many). Use <code>validate="m:1"</code> or <code>"1:1"</code> to fail fast, and <code>indicator=True</code> to see which side each row came from.</p></div>
+
+    <h3>Missing values</h3>
+    <div class="grid">
+      <div class="card"><h4><code>np.nan</code></h4><p>A float. Forces int columns to float. <code>nan != nan</code>.</p></div>
+      <div class="card"><h4><code>None</code></h4><p>Python object. Becomes NaN in numeric columns.</p></div>
+      <div class="card"><h4><code>pd.NA</code></h4><p>Missing marker for nullable dtypes (<code>Int64</code>, <code>boolean</code>, <code>string</code>): keeps ints as ints.</p></div>
+    </div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>6. Making pandas fast</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Approach (1M rows, <code>a + b</code>)</th><th>Rough time</th><th>Verdict</th></tr></thead>
+      <tbody>
+        <tr><td><code>df["a"] + df["b"]</code> (vectorised)</td><td>~2 ms</td><td>✅ always first choice</td></tr>
+        <tr><td><code>df["a"].to_numpy() + df["b"].to_numpy()</code></td><td>~1 ms</td><td>✅ for tight numeric code</td></tr>
+        <tr><td><code>np.where</code> / <code>np.select</code> for if/else</td><td>~5 ms</td><td>✅ vectorised conditions</td></tr>
+        <tr><td>list comprehension over <code>zip(df.a, df.b)</code></td><td>~100 ms</td><td>⚠️ OK for string logic</td></tr>
+        <tr><td><code>itertuples()</code></td><td>~500 ms</td><td>⚠️ if you truly must loop</td></tr>
+        <tr><td><code>df.apply(f, axis=1)</code></td><td>~5 s</td><td>❌ Python call per row</td></tr>
+        <tr><td><code>iterrows()</code></td><td>~20 s</td><td>❌ builds a Series per row</td></tr>
+      </tbody>
+    </table></div>
+<pre><code class="language-python"># ❌ O(n²): each concat copies the whole frame
+df = pd.DataFrame()
+for rec in records: df = pd.concat([df, pd.DataFrame([rec])])
+# ✅ O(n): collect plain Python rows, build once
+df = pd.DataFrame(records)
+
+# vectorised if/else instead of apply
+df["band"] = np.select([df.age &lt; 18, df.age &lt; 60], ["kid", "adult"], default="senior")</code></pre>
+    <div class="grid">
+      <div class="card"><h4>🗜️ Smaller dtypes</h4><p><code>category</code> for repeated strings (10× less memory), <code>int32</code>/<code>float32</code>, <code>pd.to_numeric(downcast=...)</code>.</p></div>
+      <div class="card"><h4>📦 Better files</h4><p>Parquet (columnar, compressed, typed) instead of CSV. Read only the columns you need.</p></div>
+      <div class="card"><h4>🧩 Chunking</h4><p><code>read_csv(chunksize=100_000)</code> for data bigger than RAM; aggregate per chunk.</p></div>
+      <div class="card"><h4>🐻‍❄️ Bigger tools</h4><p>Polars (multi-threaded, lazy, Rust), DuckDB (SQL on files), Spark/Dask for clusters.</p></div>
+    </div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>7. Tensor fundamentals</h2>
+    <div class="callout tip"><span class="label">Analogy</span><p>A tensor is a <b>NumPy array with two superpowers</b>: it can live on a <b>GPU</b> (thousands of tiny workers), and it can <b>remember how it was computed</b> so it can work out gradients automatically (autograd).</p></div>
+    <figure class="diagram">
+      <svg viewBox="0 0 1000 200" role="img" aria-label="Rank 0 scalar, rank 1 vector, rank 2 matrix, rank 3 cube, rank 4 batch of images.">
+        <g class="node c-serve"><rect x="40" y="70" width="50" height="50" rx="6"/><text class="t" x="65" y="100" text-anchor="middle">7</text></g>
+        <text class="el" x="65" y="150" text-anchor="middle">rank 0</text><text class="el" x="65" y="168" text-anchor="middle">scalar · shape ()</text><text class="el" x="65" y="186" text-anchor="middle">loss value</text>
+        <g class="node c-ai"><rect x="150" y="70" width="40" height="50"/><rect x="190" y="70" width="40" height="50"/><rect x="230" y="70" width="40" height="50"/></g>
+        <text class="el" x="210" y="150" text-anchor="middle">rank 1 · vector</text><text class="el" x="210" y="168" text-anchor="middle">shape (3,)</text><text class="el" x="210" y="186" text-anchor="middle">embedding, bias</text>
+        <g class="node c-store"><rect x="340" y="40" width="40" height="40"/><rect x="380" y="40" width="40" height="40"/><rect x="420" y="40" width="40" height="40"/><rect x="340" y="80" width="40" height="40"/><rect x="380" y="80" width="40" height="40"/><rect x="420" y="80" width="40" height="40"/></g>
+        <text class="el" x="400" y="150" text-anchor="middle">rank 2 · matrix</text><text class="el" x="400" y="168" text-anchor="middle">shape (2, 3)</text><text class="el" x="400" y="186" text-anchor="middle">table, weight matrix</text>
+        <g class="node c-ingest"><rect x="560" y="20" width="110" height="80"/><rect x="545" y="35" width="110" height="80"/><rect x="530" y="50" width="110" height="80"/></g>
+        <text class="el" x="595" y="150" text-anchor="middle">rank 3 · cube</text><text class="el" x="595" y="168" text-anchor="middle">(batch, seq_len, dim)</text><text class="el" x="595" y="186" text-anchor="middle">tokens for a transformer</text>
+        <g class="node c-obs"><rect x="740" y="25" width="70" height="55"/><rect x="733" y="32" width="70" height="55"/><rect x="726" y="39" width="70" height="55"/><rect x="840" y="45" width="70" height="55"/><rect x="833" y="52" width="70" height="55"/><rect x="826" y="59" width="70" height="55"/></g>
+        <text class="el" x="830" y="150" text-anchor="middle">rank 4 · batch of images</text><text class="el" x="830" y="168" text-anchor="middle">PyTorch (N, C, H, W)</text><text class="el" x="830" y="186" text-anchor="middle">TF/Keras (N, H, W, C)</text>
+      </svg>
+      <figcaption>Figure 5. Rank = number of axes. Most bugs in deep learning are shape bugs: print <code>.shape</code> often.</figcaption>
+    </figure>
+<pre><code class="language-python">import torch
+x = torch.tensor([[1., 2.], [3., 4.]])        # from data
+torch.zeros(2, 3); torch.randn(4, 8); torch.from_numpy(arr)   # shares memory with NumPy
+x.shape, x.dtype, x.device                     # torch.Size([2, 2]), float32, cpu
+
+device = "cuda" if torch.cuda.is_available() else "cpu"
+x = x.to(device)                               # all tensors in an op must be on the same device
+
+# autograd: track operations, then backprop
+w = torch.tensor(3.0, requires_grad=True)
+loss = (w * 2 - 4) ** 2                        # builds a computation graph
+loss.backward()                                # d(loss)/dw = 2·(2w−4)·2 = 8
+w.grad                                         # tensor(8.)
+
+with torch.no_grad(): preds = model(x)         # inference: no graph, less memory
+x.view(4) / x.reshape(4) / x.permute(1, 0) / x.unsqueeze(0)   # shape tricks</code></pre>
+    <div class="table-wrap"><table>
+      <thead><tr><th></th><th>NumPy ndarray</th><th>PyTorch tensor</th></tr></thead>
+      <tbody>
+        <tr><td>Hardware</td><td>CPU only</td><td>CPU, GPU (CUDA), Apple MPS, TPU via XLA</td></tr>
+        <tr><td>Gradients</td><td>❌</td><td>✅ autograd</td></tr>
+        <tr><td>Default float</td><td>float64</td><td>float32 (training often bf16/fp16 mixed precision)</td></tr>
+        <tr><td>API</td><td><code>axis=</code></td><td><code>dim=</code> (mostly same names)</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>8. PyTorch vs Keras vs TensorFlow</h2>
+    <div class="callout tip"><span class="label">Analogy</span><p><b>PyTorch</b> = a professional kitchen where you control every step. <b>TensorFlow</b> = a full restaurant chain with delivery, franchises and mobile kiosks (deployment ecosystem). <b>Keras</b> = a meal kit: quick, guided, fewer choices, and since Keras 3 it can be cooked in any of those kitchens (TF, PyTorch or JAX backend).</p></div>
+    <div class="table-wrap"><table>
+      <thead><tr><th></th><th>PyTorch</th><th>TensorFlow</th><th>Keras (3)</th></tr></thead>
+      <tbody>
+        <tr><td><b>What</b></td><td>Low/mid-level DL framework (Meta → Linux Foundation)</td><td>Full DL platform (Google)</td><td>High-level API, multi-backend</td></tr>
+        <tr><td><b>Style</b></td><td>Pythonic, eager, write your own loop</td><td>Eager + graph via <code>tf.function</code></td><td><code>model.compile()</code> / <code>fit()</code></td></tr>
+        <tr><td><b>Debugging</b></td><td>Easy: normal Python debugger</td><td>Harder inside graphs</td><td>Easy for standard models</td></tr>
+        <tr><td><b>Research / LLMs</b></td><td>✅ dominant (Hugging Face, vLLM, most papers)</td><td>Declining</td><td>Good for teaching and prototypes</td></tr>
+        <tr><td><b>Deployment</b></td><td>TorchScript / <code>torch.compile</code>, ONNX, TorchServe, ExecuTorch</td><td>✅ TF Serving, TFLite / LiteRT (mobile), TF.js</td><td>Via the backend</td></tr>
+        <tr><td><b>Pick when</b></td><td>Custom models, LLMs, fine-tuning, research</td><td>Existing TF stack, mobile/edge, TPU-heavy</td><td>Fast standard models, beginners, backend-agnostic code</td></tr>
+      </tbody>
+    </table></div>
+
+    <div class="grid">
+      <div class="card"><h4>PyTorch: explicit loop</h4>
+<pre><code class="language-python">model = nn.Sequential(nn.Linear(10, 32),
+          nn.ReLU(), nn.Linear(32, 1))
+opt = torch.optim.Adam(model.parameters(), 1e-3)
+loss_fn = nn.MSELoss()
+for epoch in range(10):
+    for xb, yb in loader:
+        opt.zero_grad()          # 1 clear old grads
+        loss = loss_fn(model(xb), yb)  # 2 forward
+        loss.backward()          # 3 backprop
+        opt.step()               # 4 update weights</code></pre></div>
+      <div class="card"><h4>Keras: compile + fit</h4>
+<pre><code class="language-python">model = keras.Sequential([
+    keras.layers.Dense(32, activation="relu"),
+    keras.layers.Dense(1)])
+model.compile(optimizer="adam", loss="mse")
+model.fit(X, y, epochs=10, batch_size=32,
+          validation_split=0.2,
+          callbacks=[keras.callbacks.EarlyStopping()])
+# the 4 steps above happen inside fit()</code></pre></div>
+    </div>
+    <div class="callout say"><span class="label">Say this</span><p>"For LLM and GenAI work I use PyTorch, because the ecosystem (Hugging Face, PEFT, vLLM) is built on it. Keras is great for quick standard models, and TensorFlow still makes sense where the deployment stack (TFLite, TF Serving, TPUs) is already TF."</p></div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>9. SQL: how a query actually runs</h2>
+    <div class="callout tip"><span class="label">Analogy</span><p>You <b>write</b> SQL in "menu order" (SELECT first), but the database <b>cooks</b> it in "kitchen order": get ingredients (FROM/JOIN), throw away bad ones (WHERE), sort into bowls (GROUP BY), discard small bowls (HAVING), plate it (SELECT), arrange plates (ORDER BY), serve some (LIMIT).</p></div>
+    <figure class="diagram">
+      <svg viewBox="0 0 1000 140" role="img" aria-label="Logical order: FROM and JOIN, WHERE, GROUP BY, HAVING, SELECT including window functions, DISTINCT, ORDER BY, LIMIT.">
+        <defs><marker id="arrow-sql" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+        <g class="node c-ingest"><rect x="5" y="30" width="105" height="70" rx="8"/><text class="t" x="57" y="60" text-anchor="middle">① FROM</text><text class="ts" x="57" y="80" text-anchor="middle">+ JOIN</text></g>
+        <g class="node c-sec"><rect x="130" y="30" width="105" height="70" rx="8"/><text class="t" x="182" y="60" text-anchor="middle">② WHERE</text><text class="ts" x="182" y="80" text-anchor="middle">filter rows</text></g>
+        <g class="node c-serve"><rect x="255" y="30" width="110" height="70" rx="8"/><text class="t" x="310" y="60" text-anchor="middle">③ GROUP BY</text><text class="ts" x="310" y="80" text-anchor="middle">make groups</text></g>
+        <g class="node c-sec"><rect x="385" y="30" width="105" height="70" rx="8"/><text class="t" x="437" y="60" text-anchor="middle">④ HAVING</text><text class="ts" x="437" y="80" text-anchor="middle">filter groups</text></g>
+        <g class="node c-ai"><rect x="510" y="30" width="115" height="70" rx="8"/><text class="t" x="567" y="60" text-anchor="middle">⑤ SELECT</text><text class="ts" x="567" y="80" text-anchor="middle">+ window fns</text></g>
+        <g class="node c-ai"><rect x="645" y="30" width="105" height="70" rx="8"/><text class="t" x="697" y="60" text-anchor="middle">⑥ DISTINCT</text></g>
+        <g class="node c-store"><rect x="770" y="30" width="110" height="70" rx="8"/><text class="t" x="825" y="60" text-anchor="middle">⑦ ORDER BY</text><text class="ts" x="825" y="80" text-anchor="middle">aliases OK here</text></g>
+        <g class="node c-store"><rect x="900" y="30" width="95" height="70" rx="8"/><text class="t" x="947" y="70" text-anchor="middle">⑧ LIMIT</text></g>
+        <path class="edge" d="M110 65 L130 65" marker-end="url(#arrow-sql)"/>
+        <path class="edge" d="M235 65 L255 65" marker-end="url(#arrow-sql)"/>
+        <path class="edge" d="M365 65 L385 65" marker-end="url(#arrow-sql)"/>
+        <path class="edge" d="M490 65 L510 65" marker-end="url(#arrow-sql)"/>
+        <path class="edge" d="M625 65 L645 65" marker-end="url(#arrow-sql)"/>
+        <path class="edge" d="M750 65 L770 65" marker-end="url(#arrow-sql)"/>
+        <path class="edge" d="M880 65 L900 65" marker-end="url(#arrow-sql)"/>
+        <text class="el" x="130" y="125">That's why WHERE can't use a SELECT alias or an aggregate (it runs before them) → use HAVING or a CTE.</text>
+      </svg>
+      <figcaption>Figure 6. Logical processing order. The optimizer may physically reorder steps, but results must match this order.</figcaption>
+    </figure>
+
+    <h3>Joins</h3>
+    <div class="grid">
+      <div class="card"><h4>INNER JOIN</h4><p>Only matching rows from both.</p></div>
+      <div class="card"><h4>LEFT JOIN</h4><p>All left rows; NULLs where no match on the right.</p></div>
+      <div class="card"><h4>FULL OUTER JOIN</h4><p>All rows from both sides.</p></div>
+      <div class="card"><h4>Anti-join</h4><p>Left rows with <b>no</b> match: <code>LEFT JOIN … WHERE r.id IS NULL</code> or <code>NOT EXISTS</code>.</p></div>
+      <div class="card"><h4>Self-join</h4><p>Table joined to itself: employee → manager.</p></div>
+      <div class="card"><h4>CROSS JOIN</h4><p>Every combination (n × m rows).</p></div>
+    </div>
+<pre><code>-- customers who never ordered (anti-join)
+SELECT c.id, c.name
+FROM customers c
+LEFT JOIN orders o ON o.customer_id = c.id
+WHERE o.id IS NULL;
+
+-- ⚠️ filter on the right table in ON, not WHERE, or the LEFT JOIN turns into an INNER JOIN
+LEFT JOIN orders o ON o.customer_id = c.id AND o.status = 'paid'</code></pre>
+
+    <h3>WHERE vs HAVING, GROUP BY</h3>
+<pre><code>SELECT city, COUNT(*) AS n, AVG(amount) AS avg_amt
+FROM orders
+WHERE order_date &gt;= '2026-01-01'     -- filters ROWS before grouping
+GROUP BY city
+HAVING COUNT(*) &gt; 100                -- filters GROUPS after aggregating
+ORDER BY avg_amt DESC;</code></pre>
+    <div class="callout warn"><span class="label">NULL rules</span><p><code>NULL = NULL</code> is not true (it's unknown) → use <code>IS NULL</code>. <code>COUNT(*)</code> counts rows; <code>COUNT(col)</code> skips NULLs. <code>NOT IN (subquery with a NULL)</code> returns no rows → prefer <code>NOT EXISTS</code>. Use <code>COALESCE(col, 0)</code> for defaults.</p></div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>10. Window functions</h2>
+    <div class="callout tip"><span class="label">Analogy</span><p><b>GROUP BY</b> squashes each class into one row: "class average". A <b>window function</b> keeps every student's row and writes the class average (or their rank in class) next to their name.</p></div>
+    <div class="grid">
+      <div class="card"><h4>GROUP BY dept → collapses</h4>
+        <div class="table-wrap"><table><thead><tr><th>dept</th><th>avg</th></tr></thead><tbody><tr><td>IT</td><td>80</td></tr><tr><td>HR</td><td>55</td></tr></tbody></table></div></div>
+      <div class="card"><h4>OVER (PARTITION BY dept) → keeps rows</h4>
+        <div class="table-wrap"><table><thead><tr><th>name</th><th>dept</th><th>sal</th><th>dept_avg</th><th>rank</th></tr></thead><tbody>
+          <tr><td>Ann</td><td>IT</td><td>90</td><td>80</td><td>1</td></tr><tr><td>Bob</td><td>IT</td><td>70</td><td>80</td><td>2</td></tr>
+          <tr><td>Cid</td><td>HR</td><td>60</td><td>55</td><td>1</td></tr><tr><td>Dee</td><td>HR</td><td>50</td><td>55</td><td>2</td></tr></tbody></table></div></div>
+    </div>
+<pre><code>SELECT name, dept, salary,
+       AVG(salary)  OVER (PARTITION BY dept)                       AS dept_avg,
+       RANK()       OVER (PARTITION BY dept ORDER BY salary DESC)  AS rnk,
+       LAG(salary)  OVER (PARTITION BY dept ORDER BY hired_on)     AS prev_salary,
+       SUM(salary)  OVER (ORDER BY hired_on
+                          ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_total
+FROM employees;</code></pre>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Salaries 100, 90, 90, 80</th><th>ROW_NUMBER</th><th>RANK</th><th>DENSE_RANK</th></tr></thead>
+      <tbody>
+        <tr><td>100</td><td>1</td><td>1</td><td>1</td></tr>
+        <tr><td>90</td><td>2</td><td>2</td><td>2</td></tr>
+        <tr><td>90</td><td>3</td><td>2</td><td>2</td></tr>
+        <tr><td>80</td><td>4</td><td><b>4</b> (gap)</td><td><b>3</b> (no gap)</td></tr>
+      </tbody>
+    </table></div>
+    <p><b>Others:</b> <code>LEAD</code> (next row), <code>NTILE(4)</code> (quartiles), <code>FIRST_VALUE</code> / <code>LAST_VALUE</code>, moving average with <code>ROWS BETWEEN 6 PRECEDING AND CURRENT ROW</code>.</p>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>11. CTEs, subqueries, indexes</h2>
+    <div class="grid">
+      <div class="card"><h4>CTE (<code>WITH</code>)</h4><p>A named temporary result. Reads top-down like steps in a recipe. Can be recursive (org charts, hierarchies).</p></div>
+      <div class="card"><h4>Subquery</h4><p>A query inside another. <b>Correlated</b> subqueries run once per outer row (often slow); rewrite as a JOIN or window function.</p></div>
+      <div class="card"><h4>Index</h4><p>Like a <b>book's index</b>: jump to the page instead of reading every page. Usually a B-tree. Speeds reads, slows writes, costs space.</p></div>
+    </div>
+<pre><code>WITH monthly AS (                       -- step 1
+  SELECT user_id, DATE_TRUNC('month', order_date) AS m, SUM(amount) AS spend
+  FROM orders GROUP BY 1, 2
+), ranked AS (                          -- step 2
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY m ORDER BY spend DESC) AS rn
+  FROM monthly
+)
+SELECT * FROM ranked WHERE rn &lt;= 3;     -- step 3: top 3 spenders per month
+
+CREATE INDEX idx_orders_user_date ON orders (user_id, order_date);   -- composite: leftmost column first
+EXPLAIN ANALYZE SELECT ...;            -- look for "Seq Scan" on big tables → missing index</code></pre>
+    <div class="callout warn"><span class="label">Index killers</span><p>Functions on the column (<code>WHERE YEAR(order_date) = 2026</code> → use a date range), leading wildcards (<code>LIKE '%abc'</code>), implicit type casts, filtering only on the 2nd column of a composite index, <code>SELECT *</code> when a covering index would do.</p></div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>12. Classic SQL interview patterns</h2>
+    <details class="qa"><summary>Second highest salary (or Nth)</summary><div class="answer">
+<pre><code>SELECT salary FROM (
+  SELECT salary, DENSE_RANK() OVER (ORDER BY salary DESC) AS r FROM employees
+) t WHERE r = 2 LIMIT 1;
+-- or: SELECT MAX(salary) FROM employees WHERE salary &lt; (SELECT MAX(salary) FROM employees);</code></pre></div></details>
+    <details class="qa"><summary>Top N per group (top 3 products per category)</summary><div class="answer">
+<pre><code>SELECT * FROM (
+  SELECT p.*, ROW_NUMBER() OVER (PARTITION BY category ORDER BY revenue DESC) AS rn
+  FROM products p
+) t WHERE rn &lt;= 3;          -- use RANK() if ties should all be included</code></pre></div></details>
+    <details class="qa"><summary>Find and delete duplicates</summary><div class="answer">
+<pre><code>SELECT email, COUNT(*) FROM users GROUP BY email HAVING COUNT(*) &gt; 1;   -- find
+
+WITH d AS (
+  SELECT id, ROW_NUMBER() OVER (PARTITION BY email ORDER BY created_at) AS rn FROM users
+)
+DELETE FROM users WHERE id IN (SELECT id FROM d WHERE rn &gt; 1);         -- keep the oldest</code></pre></div></details>
+    <details class="qa"><summary>Running total and 7-day moving average</summary><div class="answer">
+<pre><code>SELECT day, revenue,
+  SUM(revenue) OVER (ORDER BY day) AS running_total,
+  AVG(revenue) OVER (ORDER BY day ROWS BETWEEN 6 PRECEDING AND CURRENT ROW) AS ma_7d
+FROM daily_revenue;</code></pre></div></details>
+    <details class="qa"><summary>Month-over-month growth</summary><div class="answer">
+<pre><code>SELECT m, revenue,
+  ROUND(100.0 * (revenue - LAG(revenue) OVER (ORDER BY m))
+        / NULLIF(LAG(revenue) OVER (ORDER BY m), 0), 1) AS mom_pct
+FROM monthly_revenue;      -- NULLIF avoids divide-by-zero</code></pre></div></details>
+    <details class="qa"><summary>Consecutive days (gaps and islands)<span class="tag senior">senior</span></summary><div class="answer">
+      <p>Trick: date minus its row number is constant within a streak.</p>
+<pre><code>WITH t AS (
+  SELECT user_id, login_date,
+         login_date - ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY login_date) * INTERVAL '1 day' AS grp
+  FROM (SELECT DISTINCT user_id, login_date FROM logins) x
+)
+SELECT user_id, MIN(login_date) AS start_d, MAX(login_date) AS end_d, COUNT(*) AS streak
+FROM t GROUP BY user_id, grp HAVING COUNT(*) &gt;= 3;</code></pre></div></details>
+    <details class="qa"><summary>Retention: % of users who came back the next month<span class="tag senior">senior</span></summary><div class="answer">
+<pre><code>WITH a AS (SELECT DISTINCT user_id, DATE_TRUNC('month', event_at) AS m FROM events)
+SELECT cur.m,
+       COUNT(DISTINCT cur.user_id)                                    AS active,
+       COUNT(DISTINCT nxt.user_id)                                    AS retained,
+       ROUND(100.0 * COUNT(DISTINCT nxt.user_id) / COUNT(DISTINCT cur.user_id), 1) AS retention_pct
+FROM a cur
+LEFT JOIN a nxt ON nxt.user_id = cur.user_id AND nxt.m = cur.m + INTERVAL '1 month'
+GROUP BY cur.m ORDER BY cur.m;</code></pre></div></details>
+    <details class="qa"><summary>Employees earning more than their manager (self-join)</summary><div class="answer">
+<pre><code>SELECT e.name
+FROM employees e
+JOIN employees m ON e.manager_id = m.id
+WHERE e.salary &gt; m.salary;</code></pre></div></details>
+    <details class="qa"><summary>Pivot rows to columns (conditional aggregation)</summary><div class="answer">
+<pre><code>SELECT user_id,
+  SUM(CASE WHEN channel = 'web'    THEN 1 ELSE 0 END) AS web_orders,
+  SUM(CASE WHEN channel = 'mobile' THEN 1 ELSE 0 END) AS mobile_orders
+FROM orders GROUP BY user_id;</code></pre></div></details>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>13. SQL ↔ pandas cheat sheet and SQL facts</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>SQL</th><th>pandas</th></tr></thead>
+      <tbody>
+        <tr><td><code>SELECT a, b FROM t WHERE x &gt; 5</code></td><td><code>t.loc[t.x &gt; 5, ["a", "b"]]</code></td></tr>
+        <tr><td><code>GROUP BY k</code> + <code>SUM(v)</code></td><td><code>t.groupby("k")["v"].sum()</code></td></tr>
+        <tr><td><code>HAVING COUNT(*) &gt; 10</code></td><td><code>.filter(lambda g: len(g) &gt; 10)</code> or filter after <code>agg</code></td></tr>
+        <tr><td><code>LEFT JOIN u ON t.id = u.id</code></td><td><code>t.merge(u, on="id", how="left")</code></td></tr>
+        <tr><td><code>UNION ALL</code> / <code>UNION</code></td><td><code>pd.concat([a, b])</code> / <code>+ .drop_duplicates()</code></td></tr>
+        <tr><td><code>ORDER BY v DESC LIMIT 5</code></td><td><code>t.nlargest(5, "v")</code></td></tr>
+        <tr><td><code>ROW_NUMBER() OVER (PARTITION BY k ORDER BY v)</code></td><td><code>t.groupby("k")["v"].rank(method="first")</code></td></tr>
+        <tr><td><code>LAG(v) OVER (PARTITION BY k ORDER BY d)</code></td><td><code>t.sort_values("d").groupby("k")["v"].shift(1)</code></td></tr>
+        <tr><td><code>CASE WHEN … END</code></td><td><code>np.select</code> / <code>np.where</code></td></tr>
+        <tr><td><code>COALESCE(v, 0)</code></td><td><code>t.v.fillna(0)</code></td></tr>
+      </tbody>
+    </table></div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Question</th><th>Short answer</th></tr></thead>
+      <tbody>
+        <tr><td><b>UNION vs UNION ALL</b></td><td>UNION removes duplicates (sort/hash, slower); UNION ALL keeps all rows.</td></tr>
+        <tr><td><b>DELETE vs TRUNCATE vs DROP</b></td><td>DELETE removes chosen rows (logged, can roll back, WHERE allowed). TRUNCATE empties the table fast. DROP removes the table itself.</td></tr>
+        <tr><td><b>Primary key vs unique key</b></td><td>PK: unique + NOT NULL, one per table, usually the clustered index. Unique: allows a NULL (in most DBs), many per table.</td></tr>
+        <tr><td><b>ACID</b></td><td>Atomicity (all or nothing), Consistency (rules hold), Isolation (transactions don't see half-done work), Durability (committed = saved).</td></tr>
+        <tr><td><b>OLTP vs OLAP</b></td><td>OLTP: many small reads/writes, row stores (Postgres). OLAP: big scans/aggregations, columnar warehouses (BigQuery, Snowflake).</td></tr>
+        <tr><td><b>Normalization</b></td><td>Split data to avoid duplication (OLTP). Warehouses often denormalize into star schemas (fact + dimension tables) for fast analytics.</td></tr>
+        <tr><td><b>DDL vs DML</b></td><td>DDL defines structure (CREATE, ALTER, DROP). DML changes data (INSERT, UPDATE, DELETE).</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section>
+    <h2>14. Interview Q&amp;A</h2>
+    <details class="qa"><summary>Why is NumPy faster than Python lists?</summary><div class="answer">
+      <p>Contiguous memory of one fixed dtype (no per-item object headers or pointers), so loops run in compiled C with SIMD and good cache use, and there's no type-checking per element. Vectorised operations replace the Python interpreter loop with one C loop.</p></div></details>
+    <details class="qa"><summary>How is a DataFrame stored? Why is <code>iterrows</code> slow?</summary><div class="answer">
+      <p>Column-wise: each column is a typed array (NumPy or Arrow-backed), the columns are labelled by an Index, and rows by another Index. <code>iterrows</code> must collect one value from every column and box them into a new Series per row, which is a Python-level loop with object creation. Vectorised column ops avoid all of that.</p></div></details>
+    <details class="qa"><summary>loc vs iloc?</summary><div class="answer">
+      <p><code>loc</code> selects by labels and includes the slice end; <code>iloc</code> selects by integer position and excludes the end. With a default RangeIndex they look similar, which hides bugs after filtering or sorting, so be explicit.</p></div></details>
+    <details class="qa"><summary><code>apply</code> vs <code>map</code> vs <code>transform</code> vs <code>agg</code>?</summary><div class="answer">
+      <p><code>Series.map</code>: element-wise mapping via dict/function. <code>apply</code>: run a function per column or per row (slow when <code>axis=1</code>). <code>agg</code>: reduce to one value per group/column. <code>transform</code>: return a result the same shape as the input, e.g. group means broadcast to rows.</p></div></details>
+    <details class="qa"><summary>How do you handle a 20 GB CSV on a 16 GB laptop?</summary><div class="answer">
+      <p>Read only needed columns with smaller dtypes; process in <code>chunksize</code> pieces and aggregate; convert once to Parquet; or use DuckDB/Polars lazy scans, which stream from disk and run multi-threaded. For repeated work, push it to a warehouse or Spark.</p></div></details>
+    <details class="qa"><summary>What is broadcasting? Give an example.</summary><div class="answer">
+      <p>Arithmetic between arrays of different shapes by virtually stretching size-1 dimensions, compared from the right. Example: standardising features <code>(X - X.mean(0)) / X.std(0)</code>, where (n, d) is combined with (d,).</p></div></details>
+    <details class="qa"><summary>What is a tensor and how is it different from a NumPy array?</summary><div class="answer">
+      <p>An n-dimensional array like ndarray, plus device placement (GPU/TPU) and autograd, which records operations so gradients come from <code>.backward()</code>. PyTorch and NumPy can share memory on CPU via <code>torch.from_numpy</code> / <code>.numpy()</code>.</p></div></details>
+    <details class="qa"><summary>What do <code>zero_grad</code>, <code>backward</code> and <code>step</code> do?</summary><div class="answer">
+      <p><code>zero_grad</code> clears gradients, because PyTorch accumulates them by default. <code>backward</code> computes gradients of the loss for every parameter with <code>requires_grad</code>. <code>step</code> updates parameters with the optimizer rule (e.g. Adam). Also call <code>model.train()</code> / <code>model.eval()</code> to toggle dropout and batch norm.</p></div></details>
+    <details class="qa"><summary>PyTorch vs TensorFlow: which and why?<span class="tag senior">senior</span></summary><div class="answer">
+      <p>PyTorch for research, custom architectures and LLMs: eager, Pythonic, easy to debug, and the Hugging Face ecosystem is PyTorch-first. TensorFlow where the org already runs TF Serving, TFLite on mobile/edge or TPUs. Keras 3 lets one high-level codebase target TF, PyTorch or JAX. In practice, the ecosystem and the team's deployment stack decide.</p></div></details>
+    <details class="qa"><summary>RANK vs DENSE_RANK vs ROW_NUMBER?</summary><div class="answer">
+      <p>ROW_NUMBER gives unique 1..n even for ties. RANK gives ties the same number and leaves gaps (1, 2, 2, 4). DENSE_RANK gives ties the same number without gaps (1, 2, 2, 3).</p></div></details>
+    <details class="qa"><summary>WHERE vs HAVING?</summary><div class="answer">
+      <p>WHERE filters rows before grouping and can't use aggregates. HAVING filters groups after aggregation. Put every filter you can in WHERE: it reduces the rows that get grouped.</p></div></details>
+    <details class="qa"><summary>A query is slow. How do you investigate?<span class="tag senior">senior</span></summary><div class="answer">
+      <p>Run <code>EXPLAIN ANALYZE</code>; look for full scans on large tables, bad join order, row-estimate mismatches and spills to disk. Fixes: add or adjust indexes (composite, covering), make predicates sargable (no functions on indexed columns), select only needed columns, pre-aggregate before joining, replace correlated subqueries with joins or window functions, update statistics, and partition or cluster big tables in warehouses.</p></div></details>
+  </section>
+</main>
+</div>
+<script src="assets/glossary.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>
