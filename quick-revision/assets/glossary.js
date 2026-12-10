@@ -392,4 +392,8 @@ window.QR_GLOSSARY = {
   "PTO": ["Paid Time Off", "Leave entitlement; used as a vocabulary-mismatch example."],
   "BLEU": ["Bilingual Evaluation Understudy", "N-gram precision metric for generated text vs references."],
   "ROUGE": ["Recall-Oriented Understudy for Gisting Evaluation", "N-gram recall metric for summaries vs references."],
+
+  // ---------- Added with topic 12 ----------
+  "CDC": ["Change Data Capture", "Streaming every insert, update and delete from a database as it happens."],
+  "SHA": ["Secure Hash Algorithm", "Family of hash functions (e.g. SHA-256) used to fingerprint text."],
 };

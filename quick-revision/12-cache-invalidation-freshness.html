@@ -1,0 +1,499 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>12. Keeping RAG Answers Fresh — Quick Revision</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-title="12. Keeping RAG Answers Fresh">
+<div class="layout">
+<aside class="sidebar"></aside>
+<main>
+  <h1>Keeping RAG Answers Fresh (Cache Invalidation)</h1>
+  <p class="subtitle">Your RAG system answers correctly today. Tomorrow a source document changes, and thousands of saved answers are now wrong. This page explains in plain words, with pictures, how to find those answers, stop serving them, and replace them safely. Every jargon word is explained: invalidation, TTL, fingerprints, old-vs-new diff, golden set, blue/green, canary, rollback and tombstones.</p>
+
+  <div class="tldr">
+    <h3>TL;DR — 60-second recap</h3>
+    <ul>
+      <li><b>Cache</b> = a notebook of answers we already wrote, so we don't pay the LLM again for the same question.</li>
+      <li><b>Invalidation</b> = crossing out the notebook answers that are no longer true. It doesn't mean deleting them; it means "do not show this to anyone any more".</li>
+      <li><b>Step 1, receipt:</b> every saved answer keeps a receipt listing the exact chunks (paragraphs) it was built from.</li>
+      <li><b>Step 2, spot the change:</b> give every chunk a <b>fingerprint</b> (a hash). When the document changes, compare fingerprints to see exactly which paragraphs changed.</li>
+      <li><b>Step 3, cross out:</b> look up the receipts and cross out only the answers that used a changed paragraph. Three more safety nets catch anything missed: a version number on everything, a fingerprint check just before serving, and an expiry date (TTL).</li>
+      <li><b>Step 4, refresh safely:</b> write new answers, then check them: <b>old-vs-new diff</b> (what changed?), <b>golden-set eval</b> (re-take the practice exam), <b>blue/green index</b> (build the new library next to the old one, then switch), <b>canary</b> (show new answers to 5% of users first), <b>one-step rollback</b> (flip back instantly if it goes wrong).</li>
+      <li><b>Deleted documents:</b> remove the chunks, hard-delete the answers, and leave a <b>tombstone</b> ("this was deleted on purpose, never bring it back").</li>
+      <li><b>Golden rule:</b> for risky topics (money, legal, medical), a slow correct answer beats a fast wrong one. Never knowingly serve a stale answer.</li>
+    </ul>
+  </div>
+
+  <section>
+    <h2>1. The problem in one picture</h2>
+    <p>To save time and money, most production RAG systems <b>save (cache)</b> answers. When someone asks the same (or a very similar) question again, they get the saved answer instantly, without calling the LLM. That's great until the source document changes. The saved answer doesn't know the document changed, so it keeps repeating the old fact.</p>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 1000 300" role="img" aria-label="Monday: policy says 30 days, RAG answers 30 days and saves it in the cache. Tuesday: the policy changes to 14 days, but the cache still answers 30 days, which is now wrong.">
+        <defs><marker id="arrow-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+
+        <text class="zt" x="20" y="28">Monday — everything is correct</text>
+        <rect class="zone" x="10" y="38" width="980" height="100" rx="10"/>
+        <g class="node c-ingest"><rect x="25" y="58" width="200" height="62" rx="8"/><text class="t" x="125" y="84" text-anchor="middle">📄 Refund policy v1</text><text class="ts" x="125" y="104" text-anchor="middle">"refund within 30 days"</text></g>
+        <g class="node c-ai"><rect x="275" y="58" width="190" height="62" rx="8"/><text class="t" x="370" y="84" text-anchor="middle">🧠 RAG + LLM</text><text class="ts" x="370" y="104" text-anchor="middle">writes the answer</text></g>
+        <g class="node c-store"><rect x="515" y="58" width="210" height="62" rx="8"/><text class="t" x="620" y="84" text-anchor="middle">🗂️ Answer cache</text><text class="ts" x="620" y="104" text-anchor="middle">saves "30 days" ✅</text></g>
+        <g class="node c-user"><rect x="775" y="58" width="200" height="62" rx="8"/><text class="t" x="875" y="84" text-anchor="middle">👥 5,000 users</text><text class="ts" x="875" y="104" text-anchor="middle">hear "30 days" ✅</text></g>
+        <path class="edge" d="M225 89 L275 89" marker-end="url(#arrow-a)"/>
+        <path class="edge" d="M465 89 L515 89" marker-end="url(#arrow-a)"/>
+        <path class="edge" d="M725 89 L775 89" marker-end="url(#arrow-a)"/>
+
+        <text class="zt" x="20" y="178">Tuesday — the document changed, the cache didn't</text>
+        <rect class="zone" x="10" y="188" width="980" height="100" rx="10"/>
+        <g class="node c-ingest"><rect x="25" y="208" width="200" height="62" rx="8"/><text class="t" x="125" y="234" text-anchor="middle">📄 Refund policy v2</text><text class="ts" x="125" y="254" text-anchor="middle">"refund within 14 days"</text></g>
+        <g class="node c-ai"><rect x="275" y="208" width="190" height="62" rx="8"/><text class="t" x="370" y="234" text-anchor="middle">🧠 RAG + LLM</text><text class="ts" x="370" y="254" text-anchor="middle">never even asked 😴</text></g>
+        <g class="node c-sec"><rect x="515" y="208" width="210" height="62" rx="8"/><text class="t" x="620" y="234" text-anchor="middle">🗂️ Answer cache</text><text class="ts" x="620" y="254" text-anchor="middle">still says "30 days" ❌</text></g>
+        <g class="node c-sec"><rect x="775" y="208" width="200" height="62" rx="8"/><text class="t" x="875" y="234" text-anchor="middle">👥 5,000 users</text><text class="ts" x="875" y="254" text-anchor="middle">hear the WRONG answer</text></g>
+        <path class="edge dash" d="M225 239 L275 239" marker-end="url(#arrow-a)"/>
+        <path class="edge" d="M725 239 L775 239" marker-end="url(#arrow-a)"/>
+        <text class="el" x="620" y="198" text-anchor="middle">cache hit → LLM is skipped</text>
+      </svg>
+      <figcaption>Figure 1. The cache is fast because it skips the LLM. That's also why it never notices the document changed.</figcaption>
+    </figure>
+
+    <div class="callout tip"><span class="label">Everyday analogy for the whole page</span>
+      <p>Think of the cache as a <b>notice board of printed answers</b> in an office. Each printout was copied from the company handbook. When HR updates a handbook page, someone has to walk to the board and take down every printout that came from that page. This page is about doing that walk <b>quickly, completely and without taking down the wrong printouts</b>.</p></div>
+
+    <h3>What "cached knowledge" actually includes</h3>
+    <p>It's not only final answers. Anything the system wrote down from a document goes stale when the document changes:</p>
+    <div class="grid">
+      <div class="card"><h4>💬 Answer cache</h4><p>Saved question → answer pairs. A <b>semantic cache</b> also matches <i>similar</i> questions ("refund period?" ≈ "how long to return?").</p></div>
+      <div class="card"><h4>🔢 Embeddings / vector index</h4><p>The searchable copy of each chunk. If the chunk text changed, its vector is now wrong.</p></div>
+      <div class="card"><h4>📝 Summaries &amp; extracted facts</h4><p>Pre-written document summaries, FAQ lists, knowledge-graph facts ("Plan Pro → refund 30 days").</p></div>
+      <div class="card"><h4>🤖 Agent memory</h4><p>Things an agent "remembered" in past sessions ("this customer's plan allows 30-day refunds").</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>2. What does "invalidation" mean?</h2>
+    <p><b>To invalidate</b> a cached answer = to mark it as <b>"no longer trustworthy, do not serve"</b>. That's all. The hard part is knowing <i>which</i> answers to mark, and doing it before users see them.</p>
+
+    <div class="grid">
+      <div class="card"><h4>❌ Bad option 1: flush everything</h4><p>Delete the whole cache whenever any document changes.</p><p>Safe but painful: 50,000 answers have to be regenerated because of one changed sentence. LLM bill spikes, latency spikes, and if documents change every hour the cache is useless.</p></div>
+      <div class="card"><h4>❌ Bad option 2: only wait for expiry</h4><p>Give every answer an expiry date (say 7 days) and do nothing else.</p><p>Cheap, but users get the wrong answer for up to 7 days. Not acceptable for prices, policies or medical info.</p></div>
+      <div class="card"><h4>✅ Good option: targeted invalidation</h4><p>Work out exactly which answers used the changed paragraph, and mark only those. One changed sentence → maybe 40 answers to redo, not 50,000.</p><p>Needs two things: a <b>receipt</b> on every answer (Section 3) and a <b>fingerprint</b> on every chunk (Section 4).</p></div>
+    </div>
+
+    <h3>The four steps at a glance</h3>
+    <figure class="diagram">
+      <svg viewBox="0 0 1000 150" role="img" aria-label="Four steps: keep a receipt, spot the change, cross out affected answers, refresh safely">
+        <defs><marker id="arrow-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+        <g class="node c-serve"><rect x="10" y="30" width="215" height="90" rx="8"/><text class="t" x="117" y="62" text-anchor="middle">① Keep a receipt 🧾</text><text class="ts" x="117" y="84" text-anchor="middle">each answer lists the</text><text class="ts" x="117" y="100" text-anchor="middle">chunks it was built from</text></g>
+        <g class="node c-ingest"><rect x="265" y="30" width="215" height="90" rx="8"/><text class="t" x="372" y="62" text-anchor="middle">② Spot the change 🔍</text><text class="ts" x="372" y="84" text-anchor="middle">compare chunk fingerprints</text><text class="ts" x="372" y="100" text-anchor="middle">old doc vs new doc</text></g>
+        <g class="node c-sec"><rect x="520" y="30" width="215" height="90" rx="8"/><text class="t" x="627" y="62" text-anchor="middle">③ Cross out ✏️</text><text class="ts" x="627" y="84" text-anchor="middle">mark only the affected</text><text class="ts" x="627" y="100" text-anchor="middle">answers as "stale"</text></g>
+        <g class="node c-store"><rect x="775" y="30" width="215" height="90" rx="8"/><text class="t" x="882" y="62" text-anchor="middle">④ Refresh safely ✅</text><text class="ts" x="882" y="84" text-anchor="middle">regenerate, check, roll</text><text class="ts" x="882" y="100" text-anchor="middle">out slowly, can undo</text></g>
+        <path class="edge" d="M225 75 L265 75" marker-end="url(#arrow-b)"/>
+        <path class="edge" d="M480 75 L520 75" marker-end="url(#arrow-b)"/>
+        <path class="edge" d="M735 75 L775 75" marker-end="url(#arrow-b)"/>
+      </svg>
+      <figcaption>Figure 2. Step ① happens when an answer is first written. Steps ②–④ happen when a document changes.</figcaption>
+    </figure>
+  </section>
+
+  <section>
+    <h2>3. Step ① — Keep a receipt on every answer (lineage)</h2>
+    <p>When the system writes an answer, it staples a <b>receipt</b> to it: "I was made from chunk 14 of the refund policy, version 7, using prompt v12 and model X." The technical name is <b>lineage</b> or <b>provenance</b>: where did this answer come from?</p>
+
+<pre><code># what one saved answer looks like
+{
+  "answer_id": "A1",
+  "question": "what is the refund window for enterprise plans",
+  "answer": "You can get a refund within 30 days of the invoice date.",
+  "sources": [                                   # ← the receipt
+    {"doc": "refund-policy", "chunk": "c14", "fingerprint": "9f2a…", "doc_version": 7}
+  ],
+  "index_version": "idx_v7", "prompt_version": "p12", "model": "model-x",
+  "created_at": "2026-12-09T10:00Z",
+  "status": "valid"                              # valid | stale | deleted
+}</code></pre>
+
+    <h3>The reverse lookup: "who used this chunk?"</h3>
+    <p>Receipts tell you "answer → chunks". For invalidation you need the opposite question: <b>"chunk 14 changed, which answers used it?"</b> So we also keep a <b>reverse index</b>: a simple table from each chunk to the list of answers that cited it. It's like the index at the back of a book, but pointing to answers instead of pages.</p>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 1000 300" role="img" aria-label="Three chunks on the left, five answers on the right connected by lines. Chunk c14 changed, so answers A1, A3 and A4 that used it are marked stale; A2 and A5 are untouched.">
+        <defs><marker id="arrow-c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+        <text class="zt" x="40" y="24">Chunks (paragraphs of the doc)</text>
+        <text class="zt" x="640" y="24">Saved answers</text>
+
+        <g class="node c-store"><rect x="40" y="40" width="250" height="56" rx="8"/><text class="t" x="165" y="64" text-anchor="middle">c12 · "Who can request…"</text><text class="ts" x="165" y="83" text-anchor="middle">unchanged ✅</text></g>
+        <g class="node c-sec"><rect x="40" y="120" width="250" height="56" rx="8"/><text class="t" x="165" y="144" text-anchor="middle">c14 · "Refund within 30 → 14 days"</text><text class="ts" x="165" y="163" text-anchor="middle">CHANGED ⚠️</text></g>
+        <g class="node c-store"><rect x="40" y="200" width="250" height="56" rx="8"/><text class="t" x="165" y="224" text-anchor="middle">c22 · "How to submit a claim"</text><text class="ts" x="165" y="243" text-anchor="middle">unchanged ✅</text></g>
+
+        <g class="node c-sec"><rect x="640" y="30" width="330" height="40" rx="8"/><text class="t" x="805" y="55" text-anchor="middle">A1 "Refund window?" → stale ✏️</text></g>
+        <g class="node c-store"><rect x="640" y="82" width="330" height="40" rx="8"/><text class="t" x="805" y="107" text-anchor="middle">A2 "Who can ask for refunds?" → keep ✅</text></g>
+        <g class="node c-sec"><rect x="640" y="134" width="330" height="40" rx="8"/><text class="t" x="805" y="159" text-anchor="middle">A3 "Can I return after 3 weeks?" → stale ✏️</text></g>
+        <g class="node c-sec"><rect x="640" y="186" width="330" height="40" rx="8"/><text class="t" x="805" y="211" text-anchor="middle">A4 "Refund steps + deadline?" → stale ✏️</text></g>
+        <g class="node c-store"><rect x="640" y="238" width="330" height="40" rx="8"/><text class="t" x="805" y="263" text-anchor="middle">A5 "Where do I submit a claim?" → keep ✅</text></g>
+
+        <path class="edge" d="M290 68 L640 102" marker-end="url(#arrow-c)"/>
+        <path class="edge" d="M290 140 L640 50" marker-end="url(#arrow-c)"/>
+        <path class="edge" d="M290 148 L640 154" marker-end="url(#arrow-c)"/>
+        <path class="edge" d="M290 156 L640 204" marker-end="url(#arrow-c)"/>
+        <path class="edge" d="M290 228 L640 210" marker-end="url(#arrow-c)"/>
+        <path class="edge" d="M290 236 L640 258" marker-end="url(#arrow-c)"/>
+        <text class="el num" x="465" y="292" text-anchor="middle">reverse index: c14 → [A1, A3, A4]</text>
+      </svg>
+      <figcaption>Figure 3. Only the answers connected to the changed chunk get crossed out. A4 used both c14 and c22; one changed source is enough to make it stale.</figcaption>
+    </figure>
+
+    <div class="callout warn"><span class="label">If you skip the receipt</span><p>An answer with no receipt is an <b>orphan</b>: you can't tell which documents it depends on, so the only ways to fix it are flushing everything or waiting for it to expire. Make "every cached answer has a receipt" a hard rule, and track the orphan count (target: zero).</p></div>
+  </section>
+
+  <section>
+    <h2>4. Step ② — Spot exactly what changed (fingerprints)</h2>
+    <p>A <b>fingerprint</b> (technically a <b>hash</b>, such as SHA-256) is a short code calculated from a piece of text. The same text always gives the same code, and changing even one character gives a completely different code. So instead of comparing whole documents word by word, we compare small codes.</p>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 1000 250" role="img" aria-label="Old document version 7 and new version 8 split into the same chunks. Fingerprints match for c12, c13, c15, c22. c14 has a different fingerprint, so it changed. c23 is new in version 8.">
+        <defs><marker id="arrow-d" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+        <text class="zt" x="30" y="24">Old version v7</text>
+        <text class="zt" x="560" y="24">New version v8 (uploaded today)</text>
+
+        <g class="node c-user"><rect x="30" y="36" width="390" height="34" rx="6"/><text class="t" x="45" y="58">c12 · fingerprint 4b1e…</text></g>
+        <g class="node c-user"><rect x="30" y="78" width="390" height="34" rx="6"/><text class="t" x="45" y="100">c14 · fingerprint 9f2a…  ("30 days")</text></g>
+        <g class="node c-user"><rect x="30" y="120" width="390" height="34" rx="6"/><text class="t" x="45" y="142">c15 · fingerprint 77c0…</text></g>
+        <g class="node c-user"><rect x="30" y="162" width="390" height="34" rx="6"/><text class="t" x="45" y="184">c22 · fingerprint d310…</text></g>
+
+        <g class="node c-store"><rect x="560" y="36" width="410" height="34" rx="6"/><text class="t" x="575" y="58">c12 · 4b1e…  same → skip ✅</text></g>
+        <g class="node c-sec"><rect x="560" y="78" width="410" height="34" rx="6"/><text class="t" x="575" y="100">c14 · e85d…  DIFFERENT → changed ⚠️</text></g>
+        <g class="node c-store"><rect x="560" y="120" width="410" height="34" rx="6"/><text class="t" x="575" y="142">c15 · 77c0…  same → skip ✅</text></g>
+        <g class="node c-store"><rect x="560" y="162" width="410" height="34" rx="6"/><text class="t" x="575" y="184">c22 · d310…  same → skip ✅</text></g>
+        <g class="node c-ingest"><rect x="560" y="204" width="410" height="34" rx="6"/><text class="t" x="575" y="226">c23 · 1a9b…  NEW chunk → just add it ➕</text></g>
+
+        <path class="edge" d="M420 53 L560 53" marker-end="url(#arrow-d)"/>
+        <path class="edge" d="M420 95 L560 95" marker-end="url(#arrow-d)"/>
+        <path class="edge" d="M420 137 L560 137" marker-end="url(#arrow-d)"/>
+        <path class="edge" d="M420 179 L560 179" marker-end="url(#arrow-d)"/>
+      </svg>
+      <figcaption>Figure 4. Compare fingerprints chunk by chunk. Only c14 needs re-embedding and only its answers need invalidating. A new chunk (c23) doesn't make old answers wrong, though it may make them incomplete (see the tip below).</figcaption>
+    </figure>
+
+    <h3>How do we even know the document changed?</h3>
+    <dl class="kv">
+      <dt>Push (best)</dt><dd>The source system announces changes: a webhook from SharePoint/Confluence, or CDC (change data capture) from a database, which streams every insert/update/delete.</dd>
+      <dt>Pull (fallback)</dt><dd>A scheduled job re-reads sources every N minutes and compares the "last modified" time or the document's fingerprint.</dd>
+    </dl>
+
+    <h3>Not every change matters</h3>
+    <div class="grid">
+      <div class="card"><h4>🧹 Cosmetic change</h4><p>Fixed a typo, changed bold to italic, extra spaces. <b>Clean the text before fingerprinting</b> (strip formatting, collapse spaces) so these produce the same fingerprint and invalidate nothing.</p></div>
+      <div class="card"><h4>⚠️ Meaning change</h4><p>"30 days" → "14 days", a new price, a removed rule. Must invalidate. A small LLM or simple rules (numbers, dates, "not") can label a change as cosmetic or material.</p></div>
+      <div class="card"><h4>➕ New content</h4><p>A brand-new section. Old answers aren't <i>wrong</i>, but some may now be <i>incomplete</i>. Re-test answers whose questions are semantically close to the new chunk.</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>5. Step ③ — Cross out affected answers (four safety nets)</h2>
+    <p>The reverse index does most of the work. But pipelines fail, queues get backed up and bugs happen, so good systems have <b>four layers</b>, each catching what the one before missed. Like a building with smoke detectors, sprinklers, fire doors <i>and</i> a fire extinguisher.</p>
+
+    <div class="grid">
+      <div class="card"><h4>Net 1 · Targeted cross-out 🎯</h4><p>The reverse index says c14 → [A1, A3, A4]. Mark those three <code>stale</code>.</p><p>Catches: the normal, everyday change.</p></div>
+      <div class="card"><h4>Net 2 · Version number in the key 🔢</h4><p>The cache key includes <code>index_version</code>, <code>prompt_version</code> and <code>model</code>. Re-embed everything, change the prompt or switch models → bump the version → every old answer automatically stops matching.</p><p>Catches: big, system-wide changes.</p></div>
+      <div class="card"><h4>Net 3 · Check before serving 🔎</h4><p>Just before showing a saved answer, look at its receipt and ask "are these chunk fingerprints still the current ones?" It's one quick key-value lookup (milliseconds).</p><p>Catches: anything nets 1–2 missed or haven't processed yet. <b>This is the most important net.</b></p></div>
+      <div class="card"><h4>Net 4 · Expiry date (TTL) ⏳</h4><p>Every answer expires after a fixed time no matter what. Explained in detail below.</p><p>Catches: the unknown unknowns, such as an answer whose receipt was wrong.</p></div>
+    </div>
+
+    <h3>What is TTL?</h3>
+    <p><b>TTL = Time To Live</b>: the maximum time a saved item may be used before it is thrown away automatically. It's the <b>expiry date on a milk carton</b>. You don't test the milk, you just stop drinking it after the date.</p>
+    <ul>
+      <li>Set when the answer is saved: e.g. "valid for 24 hours".</li>
+      <li>After 24 hours the cache treats it as missing → a fresh answer is generated.</li>
+      <li>Pick it by how fast the topic changes: stock levels or prices → minutes to hours · HR policy → days · product history → weeks.</li>
+      <li><b>TTL alone is not enough</b>: inside the 24 hours, a changed answer is still served. That's why TTL is the <i>last</i> net, not the first.</li>
+    </ul>
+
+    <h3>What happens on every request</h3>
+    <figure class="diagram">
+      <svg viewBox="0 0 1000 330" role="img" aria-label="Request flow: question, then four checks in a row (found in cache, marked valid, version matches, fingerprints still current, younger than TTL). If all pass, serve the saved answer. If any fails, generate a fresh answer with RAG.">
+        <defs><marker id="arrow-e" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+        <g class="node c-user"><rect x="10" y="40" width="120" height="60" rx="8"/><text class="t" x="70" y="66" text-anchor="middle">❓ Question</text><text class="ts" x="70" y="85" text-anchor="middle">from a user</text></g>
+        <g class="node c-serve"><rect x="160" y="40" width="140" height="60" rx="8"/><text class="t" x="230" y="66" text-anchor="middle">In cache?</text><text class="ts" x="230" y="85" text-anchor="middle">same / similar Q</text></g>
+        <g class="node c-serve"><rect x="330" y="40" width="140" height="60" rx="8"/><text class="t" x="400" y="66" text-anchor="middle">Not crossed out?</text><text class="ts" x="400" y="85" text-anchor="middle">net 1 · status=valid</text></g>
+        <g class="node c-serve"><rect x="500" y="40" width="140" height="60" rx="8"/><text class="t" x="570" y="66" text-anchor="middle">Version matches?</text><text class="ts" x="570" y="85" text-anchor="middle">net 2 · idx, prompt</text></g>
+        <g class="node c-serve"><rect x="670" y="40" width="150" height="60" rx="8"/><text class="t" x="745" y="66" text-anchor="middle">Fingerprints current?</text><text class="ts" x="745" y="85" text-anchor="middle">net 3 · receipt check</text></g>
+        <g class="node c-serve"><rect x="850" y="40" width="140" height="60" rx="8"/><text class="t" x="920" y="66" text-anchor="middle">Not expired?</text><text class="ts" x="920" y="85" text-anchor="middle">net 4 · TTL</text></g>
+        <path class="edge" d="M130 70 L160 70" marker-end="url(#arrow-e)"/>
+        <path class="edge" d="M300 70 L330 70" marker-end="url(#arrow-e)"/>
+        <path class="edge" d="M470 70 L500 70" marker-end="url(#arrow-e)"/>
+        <path class="edge" d="M640 70 L670 70" marker-end="url(#arrow-e)"/>
+        <path class="edge" d="M820 70 L850 70" marker-end="url(#arrow-e)"/>
+        <text class="el" x="315" y="34" text-anchor="middle">yes</text><text class="el" x="485" y="34" text-anchor="middle">yes</text><text class="el" x="655" y="34" text-anchor="middle">yes</text><text class="el" x="835" y="34" text-anchor="middle">yes</text>
+
+        <g class="node c-store"><rect x="780" y="160" width="210" height="62" rx="8"/><text class="t" x="885" y="186" text-anchor="middle">⚡ Serve saved answer</text><text class="ts" x="885" y="205" text-anchor="middle">fast and cheap (~20 ms)</text></g>
+        <path class="edge" d="M920 100 L920 160" marker-end="url(#arrow-e)"/><text class="el" x="928" y="135">all yes</text>
+
+        <g class="node c-ai"><rect x="230" y="250" width="420" height="62" rx="8"/><text class="t" x="440" y="276" text-anchor="middle">🧠 Generate a fresh answer with RAG (~2–4 s)</text><text class="ts" x="440" y="295" text-anchor="middle">retrieve from the current index → LLM → save with a new receipt</text></g>
+        <path class="edge dash" d="M230 100 L230 230 L330 230 L330 250" marker-end="url(#arrow-e)"/>
+        <path class="edge dash" d="M400 100 L400 250" marker-end="url(#arrow-e)"/>
+        <path class="edge dash" d="M570 100 L570 250" marker-end="url(#arrow-e)"/>
+        <path class="edge dash" d="M745 100 L745 230 L600 230 L600 250" marker-end="url(#arrow-e)"/>
+        <path class="edge dash" d="M880 100 L880 140 L650 262" marker-end="url(#arrow-e)"/>
+        <text class="el" x="440" y="160" text-anchor="middle">any "no" →</text>
+      </svg>
+      <figcaption>Figure 5. A saved answer is served only if it passes every check. Any failure falls through to a fresh RAG answer, which is slower but correct.</figcaption>
+    </figure>
+
+    <div class="callout tip"><span class="label">Cross out, don't throw away ("soft invalidation")</span><p>Marking an answer <code>stale</code> instead of deleting it lets you (a) compare the old answer with the new one in Step ④, (b) answer audit questions like "what did we tell this customer on 9 December?", and (c) undo quickly if the document change itself was a mistake. Hard deletion is only for removed or legally restricted content (Section 8).</p></div>
+  </section>
+
+  <section>
+    <h2>6. Step ④ — Refresh safely</h2>
+    <p>Crossing out is half the job. Now the crossed-out answers need replacements, and the new answers could themselves be wrong: the new chunk might be badly split, the retriever might now pick a different paragraph, or the LLM might misread the new wording. So we <b>never swap thousands of answers in blindly</b>. Here is the safe path:</p>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 1000 300" role="img" aria-label="Refresh pipeline: stale answers queue, prioritise by traffic and risk, regenerate on the new green index, automatic checks (old versus new diff, groundedness, golden set), human review for risky topics, canary to 5 percent of users, then 100 percent. A rollback arrow returns to the old version at any point.">
+        <defs><marker id="arrow-f" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+        <g class="node c-sec"><rect x="10" y="40" width="150" height="70" rx="8"/><text class="t" x="85" y="68" text-anchor="middle">✏️ Stale queue</text><text class="ts" x="85" y="88" text-anchor="middle">A1, A3, A4 …</text></g>
+        <g class="node c-serve"><rect x="190" y="40" width="150" height="70" rx="8"/><text class="t" x="265" y="68" text-anchor="middle">📊 Prioritise</text><text class="ts" x="265" y="88" text-anchor="middle">most asked + riskiest first</text></g>
+        <g class="node c-ai"><rect x="370" y="40" width="160" height="70" rx="8"/><text class="t" x="450" y="68" text-anchor="middle">🧠 Regenerate</text><text class="ts" x="450" y="88" text-anchor="middle">on the new (green) index</text></g>
+        <g class="node c-obs"><rect x="560" y="20" width="200" height="110" rx="8"/><text class="t" x="660" y="46" text-anchor="middle">🧪 Automatic checks</text><text class="ts" x="660" y="68" text-anchor="middle">old-vs-new diff</text><text class="ts" x="660" y="86" text-anchor="middle">groundedness (uses only sources?)</text><text class="ts" x="660" y="104" text-anchor="middle">golden-set exam passes?</text></g>
+        <g class="node c-user"><rect x="790" y="40" width="200" height="70" rx="8"/><text class="t" x="890" y="68" text-anchor="middle">🧑‍⚖️ Human review</text><text class="ts" x="890" y="88" text-anchor="middle">only risky / suspicious ones</text></g>
+        <path class="edge" d="M160 75 L190 75" marker-end="url(#arrow-f)"/>
+        <path class="edge" d="M340 75 L370 75" marker-end="url(#arrow-f)"/>
+        <path class="edge" d="M530 75 L560 75" marker-end="url(#arrow-f)"/>
+        <path class="edge" d="M760 75 L790 75" marker-end="url(#arrow-f)"/>
+
+        <g class="node c-ingest"><rect x="560" y="180" width="200" height="70" rx="8"/><text class="t" x="660" y="208" text-anchor="middle">🐤 Canary</text><text class="ts" x="660" y="228" text-anchor="middle">5% of users see new answers</text></g>
+        <g class="node c-store"><rect x="790" y="180" width="200" height="70" rx="8"/><text class="t" x="890" y="208" text-anchor="middle">✅ 100% rollout</text><text class="ts" x="890" y="228" text-anchor="middle">25% → 50% → everyone</text></g>
+        <path class="edge" d="M890 110 L890 145 L660 145 L660 180" marker-end="url(#arrow-f)"/>
+        <path class="edge" d="M760 215 L790 215" marker-end="url(#arrow-f)"/><text class="el" x="775" y="205" text-anchor="middle">healthy</text>
+
+        <g class="node c-sec"><rect x="190" y="180" width="300" height="70" rx="8"/><text class="t" x="340" y="208" text-anchor="middle">↩️ One-step rollback</text><text class="ts" x="340" y="228" text-anchor="middle">flip back to the old (blue) version</text></g>
+        <path class="edge dash" d="M560 215 L490 215" marker-end="url(#arrow-f)"/><text class="el" x="525" y="270" text-anchor="middle">metrics worse? → undo</text>
+        <path class="edge dash" d="M660 130 L660 160 L520 160 L470 180" marker-end="url(#arrow-f)"/><text class="el" x="560" y="155" text-anchor="end">checks fail →</text>
+      </svg>
+      <figcaption>Figure 6. The safe refresh path. Each box is explained below in plain words.</figcaption>
+    </figure>
+
+    <h3>6a. Prioritise: what to refresh first</h3>
+    <p>Regenerating 5,000 answers at once can hit LLM rate limits and the budget. So sort the queue:</p>
+    <ul>
+      <li><b>Eager</b> (regenerate right now): the most-asked answers and high-risk topics (pricing, legal, medical, security).</li>
+      <li><b>Lazy</b> (regenerate only when someone asks again): the long tail of rarely asked questions. Many will never be asked again, so you never pay for them.</li>
+    </ul>
+
+    <h3>6b. Old-vs-new diff: "what changed in the answer?"</h3>
+    <p>Put the old answer and the new answer side by side, like the "track changes" view in Word, and sort the result into three buckets:</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>What the diff shows</th><th>Example</th><th>Action</th></tr></thead>
+      <tbody>
+        <tr><td>✅ <b>Same meaning</b></td><td>Old: "Claims are filed in the portal." New: "File your claim through the portal."</td><td>Auto-approve. Only wording changed.</td></tr>
+        <tr><td>✅ <b>Expected change</b>: the answer changed in the same place the document changed</td><td>Old: "30 days." New: "14 days." The document edit was 30 → 14.</td><td>Auto-approve. This is exactly what we wanted.</td></tr>
+        <tr><td>⚠️ <b>Unexpected change</b></td><td>The document changed the refund days, but the new answer also dropped the "enterprise only" condition.</td><td>Send to a human. Something else broke (retrieval picked a different chunk, or the LLM drifted).</td></tr>
+        <tr><td>🚩 <b>Answer got worse</b></td><td>New answer: "I don't have information about that."</td><td>Block and investigate. The new chunk is probably badly split or not indexed.</td></tr>
+      </tbody>
+    </table></div>
+    <p>The comparison is done by an LLM judge ("do these two answers say the same thing? if not, what differs?") or by comparing extracted facts/claims, not by character-by-character text comparison.</p>
+
+    <h3>6c. Golden-set eval: re-take the practice exam</h3>
+    <p>A <b>golden set</b> is a fixed list of, say, 200 real questions where experts have written down the <b>correct answer</b>: an exam paper with the answer key. <b>Eval</b> (evaluation) = run all 200 questions through the system and score the answers against the key.</p>
+    <ul>
+      <li>Run it <b>before</b> switching to the new index. If the score was 92% yesterday and is 85% today, stop: the update broke something.</li>
+      <li>Watch for <b>regressions</b>: questions that used to pass and now fail. Those point straight at the broken part.</li>
+      <li><b>Catch:</b> the answer key can go stale too! If the key still says "30 days", the correct new answer "14 days" will fail. Give golden-set items receipts as well, and update them when their source chunks change.</li>
+    </ul>
+    <p>Topic 11 covers how to build golden sets and which scores to use (faithfulness, correctness and so on).</p>
+
+    <h3>6d. Blue/green index: build the new library next to the old one</h3>
+    <p>Instead of editing the live vector index while users are searching it, build a <b>complete new copy</b> next to it. The live one is called <b>blue</b>, the new one <b>green</b>. Users only ever talk to a pointer called <code>live</code>. Switching is just moving the pointer.</p>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 1000 250" role="img" aria-label="Users talk to a pointer called live. Before: live points to the blue index v7. The green index v8 is built and tested on the side. Switch: live points to green. Blue is kept, so rollback means pointing live back at blue.">
+        <defs><marker id="arrow-g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+        <g class="node c-user"><rect x="20" y="95" width="140" height="60" rx="8"/><text class="t" x="90" y="121" text-anchor="middle">👥 Users</text><text class="ts" x="90" y="140" text-anchor="middle">ask questions</text></g>
+        <g class="node c-obs"><rect x="230" y="95" width="160" height="60" rx="8"/><text class="t" x="310" y="121" text-anchor="middle">👉 "live" pointer</text><text class="ts" x="310" y="140" text-anchor="middle">a name / alias</text></g>
+        <path class="edge" d="M160 125 L230 125" marker-end="url(#arrow-g)"/>
+
+        <g class="node c-serve"><rect x="520" y="30" width="250" height="70" rx="8"/><text class="t" x="645" y="58" text-anchor="middle">🔵 Blue index v7 (old)</text><text class="ts" x="645" y="78" text-anchor="middle">serving now · kept as backup</text></g>
+        <g class="node c-store"><rect x="520" y="150" width="250" height="70" rx="8"/><text class="t" x="645" y="178" text-anchor="middle">🟢 Green index v8 (new)</text><text class="ts" x="645" y="198" text-anchor="middle">built + golden-set tested first</text></g>
+        <path class="edge" d="M390 115 L520 65" marker-end="url(#arrow-g)"/><text class="el" x="440" y="78" text-anchor="middle">before</text>
+        <path class="edge dash" d="M390 135 L520 185" marker-end="url(#arrow-g)"/><text class="el" x="440" y="182" text-anchor="middle">after switch</text>
+        <text class="el" x="800" y="60">① build green alongside</text>
+        <text class="el" x="800" y="80">② test it (golden set)</text>
+        <text class="el" x="800" y="180">③ move the pointer (1 second)</text>
+        <text class="el" x="800" y="200">④ problem? point back at blue</text>
+      </svg>
+      <figcaption>Figure 7. Blue/green. Users never see a half-updated index, and going back is as quick as going forward.</figcaption>
+    </figure>
+    <p>Analogy: a shop builds and stocks a new shelf in the back room. When it's ready, they swap it onto the shop floor in one move, and keep the old shelf in the back until they're sure. Customers never see half-filled shelves.</p>
+
+    <h3>6e. Canary: let 5% of users try it first</h3>
+    <p>The name comes from coal miners, who took a canary into the mine: if there was gas, the bird reacted first and warned everyone. A <b>canary rollout</b> shows the new answers to a <b>small slice of users</b> (e.g. 5%) while 95% keep the old ones. If the 5% are fine, increase step by step.</p>
+    <div class="stack"><span class="c-store" style="--w:5%">5%</span><span class="c-serve" style="--w:95%">95% still on the old version (blue)</span></div>
+    <div class="stack"><span class="c-store" style="--w:25%">25% new</span><span class="c-serve" style="--w:75%">75% old</span></div>
+    <div class="stack"><span class="c-store" style="--w:100%">100% on the new version (green) ✅</span></div>
+    <p class="subtitle">Move to the next stage only while the canary group's numbers are as good as or better than the old group's.</p>
+    <p><b>What to watch during the canary:</b> 👎 thumbs-down rate, "talk to a human" escalations, people re-asking the same question, groundedness scores from sampled LLM-judge checks, errors and latency.</p>
+
+    <h3>6f. One-step rollback: an undo button</h3>
+    <p><b>Rollback</b> = going back to the previous working version. <b>One-step</b> means it's a single, instant action, with nothing to rebuild:</p>
+    <ul>
+      <li>Because of blue/green, the old index still exists → point <code>live</code> back at blue.</li>
+      <li>Because of soft invalidation, the old answers still exist → un-mark them.</li>
+      <li>Because of canary, at most 5–25% of users saw the problem, and only for minutes.</li>
+    </ul>
+    <p>Analogy: Ctrl+Z, not "rewrite the document from memory".</p>
+  </section>
+
+  <section>
+    <h2>7. While refreshing: what does the user get?</h2>
+    <p>There's always a gap between "answer crossed out" and "new answer ready". Decide in advance what users get in that gap:</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Topic risk</th><th>Do this</th><th>Why</th></tr></thead>
+      <tbody>
+        <tr><td>🟢 Low (how-to, general info)</td><td>Skip the cache and generate a fresh answer live. Optionally save it.</td><td>A few seconds slower, but always correct.</td></tr>
+        <tr><td>🔴 High (price, legal, medical, contract)</td><td>Fresh answer only. <b>Never</b> serve the old one "just for now".</td><td>A fast wrong answer is worse than a slow right one.</td></tr>
+        <tr><td>Any</td><td>Optionally add "ℹ️ This policy was updated on 10 Dec."</td><td>Users trust a system that tells them things changed.</td></tr>
+      </tbody>
+    </table></div>
+    <div class="callout warn"><span class="label">Watch out for "stale-while-revalidate"</span><p>A common web-caching trick: serve the old copy immediately while refreshing in the background. It's fine for a news page image. It's <b>dangerous</b> for AI answers, because the old copy is now known to be wrong.</p></div>
+  </section>
+
+  <section>
+    <h2>8. Deleted documents and tombstones</h2>
+    <p>Deletion is harder than editing. A document might be removed because it was wrong, confidential, or because the law requires it (for example a GDPR "right to be forgotten" request). Then <b>every copy and everything derived from it</b> must go, not only the answers.</p>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 1000 230" role="img" aria-label="A deleted document: its chunks are removed from the vector index, answers, summaries, graph facts and agent memory are hard-deleted, and a tombstone record is left so a later re-sync cannot bring it back.">
+        <defs><marker id="arrow-h" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+        <g class="node c-sec"><rect x="20" y="80" width="190" height="70" rx="8"/><text class="t" x="115" y="108" text-anchor="middle">🗑️ Doc deleted</text><text class="ts" x="115" y="128" text-anchor="middle">"old-salary-bands.pdf"</text></g>
+        <g class="node c-sec"><rect x="290" y="10" width="300" height="44" rx="8"/><text class="t" x="440" y="37" text-anchor="middle">Remove its chunks + vectors from the index</text></g>
+        <g class="node c-sec"><rect x="290" y="64" width="300" height="44" rx="8"/><text class="t" x="440" y="91" text-anchor="middle">Hard-delete answers that used it</text></g>
+        <g class="node c-sec"><rect x="290" y="118" width="300" height="44" rx="8"/><text class="t" x="440" y="145" text-anchor="middle">Delete summaries, graph facts, agent memory</text></g>
+        <g class="node c-sec"><rect x="290" y="172" width="300" height="44" rx="8"/><text class="t" x="440" y="199" text-anchor="middle">Remove from golden sets / training data</text></g>
+        <path class="edge" d="M210 105 L290 32" marker-end="url(#arrow-h)"/>
+        <path class="edge" d="M210 110 L290 86" marker-end="url(#arrow-h)"/>
+        <path class="edge" d="M210 120 L290 140" marker-end="url(#arrow-h)"/>
+        <path class="edge" d="M210 125 L290 194" marker-end="url(#arrow-h)"/>
+        <g class="node c-user"><rect x="680" y="70" width="300" height="90" rx="8"/><text class="t" x="830" y="100" text-anchor="middle">🪦 Tombstone left behind</text><text class="ts" x="830" y="122" text-anchor="middle">"old-salary-bands.pdf · deleted on purpose</text><text class="ts" x="830" y="140" text-anchor="middle">10 Dec 2026 · reason: confidential · never re-add"</text></g>
+        <path class="edge dash" d="M590 115 L680 115" marker-end="url(#arrow-h)"/>
+      </svg>
+      <figcaption>Figure 8. Follow the receipts to every derived copy, then leave a tombstone.</figcaption>
+    </figure>
+
+    <h3>What is a tombstone?</h3>
+    <p>A <b>tombstone</b> is a small record that says <b>"this item existed and was deleted on purpose"</b>. Without it, the next nightly sync sees the file still sitting in some old backup or mirror, thinks "oh, a new document!", and quietly re-adds it. Like a grave marker: the thing is gone, but there's a sign so nobody digs it back up. Ingestion checks the tombstone list before adding anything.</p>
+    <ul>
+      <li>Edits → <b>soft</b> invalidation (mark stale, keep for comparison and audit).</li>
+      <li>Deletions → <b>hard</b> invalidation (really erase the text) + tombstone.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>9. The whole system on one page</h2>
+    <figure class="diagram">
+      <svg viewBox="0 0 1000 330" role="img" aria-label="End to end: source change, change detection with fingerprints, re-chunk and re-embed only changed chunks into the green index, reverse index marks affected answers stale, refresh worker regenerates and checks, golden set gates the switch, canary then full rollout. At serve time, the cache checks status, version, fingerprints and TTL before serving.">
+        <defs><marker id="arrow-i" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+        <text class="zt" x="20" y="22">When a document changes (background)</text>
+        <rect class="zone" x="10" y="30" width="980" height="150" rx="10"/>
+        <g class="node c-ingest"><rect x="25" y="50" width="150" height="56" rx="8"/><text class="t" x="100" y="74" text-anchor="middle">📄 Source change</text><text class="ts" x="100" y="92" text-anchor="middle">webhook / CDC</text></g>
+        <g class="node c-ingest"><rect x="205" y="50" width="160" height="56" rx="8"/><text class="t" x="285" y="74" text-anchor="middle">🔍 Fingerprint diff</text><text class="ts" x="285" y="92" text-anchor="middle">which chunks changed?</text></g>
+        <g class="node c-store"><rect x="395" y="50" width="170" height="56" rx="8"/><text class="t" x="480" y="74" text-anchor="middle">🟢 Update green index</text><text class="ts" x="480" y="92" text-anchor="middle">re-embed changed only</text></g>
+        <g class="node c-sec"><rect x="205" y="116" width="160" height="56" rx="8"/><text class="t" x="285" y="140" text-anchor="middle">✏️ Reverse index</text><text class="ts" x="285" y="158" text-anchor="middle">mark answers stale</text></g>
+        <g class="node c-ai"><rect x="395" y="116" width="170" height="56" rx="8"/><text class="t" x="480" y="140" text-anchor="middle">🧠 Refresh worker</text><text class="ts" x="480" y="158" text-anchor="middle">hot + risky first</text></g>
+        <g class="node c-obs"><rect x="595" y="80" width="180" height="62" rx="8"/><text class="t" x="685" y="106" text-anchor="middle">🧪 Checks</text><text class="ts" x="685" y="125" text-anchor="middle">diff · grounded · golden set</text></g>
+        <g class="node c-store"><rect x="805" y="80" width="175" height="62" rx="8"/><text class="t" x="892" y="106" text-anchor="middle">🐤 Canary → 100%</text><text class="ts" x="892" y="125" text-anchor="middle">↩️ rollback ready</text></g>
+        <path class="edge" d="M175 78 L205 78" marker-end="url(#arrow-i)"/>
+        <path class="edge" d="M365 78 L395 78" marker-end="url(#arrow-i)"/>
+        <path class="edge" d="M285 106 L285 116" marker-end="url(#arrow-i)"/>
+        <path class="edge" d="M365 144 L395 144" marker-end="url(#arrow-i)"/>
+        <path class="edge" d="M565 78 L595 100" marker-end="url(#arrow-i)"/>
+        <path class="edge" d="M565 144 L595 122" marker-end="url(#arrow-i)"/>
+        <path class="edge" d="M775 111 L805 111" marker-end="url(#arrow-i)"/>
+
+        <text class="zt" x="20" y="212">Every user request (foreground)</text>
+        <rect class="zone" x="10" y="220" width="980" height="100" rx="10"/>
+        <g class="node c-user"><rect x="25" y="240" width="150" height="60" rx="8"/><text class="t" x="100" y="266" text-anchor="middle">❓ Question</text></g>
+        <g class="node c-serve"><rect x="215" y="240" width="330" height="60" rx="8"/><text class="t" x="380" y="264" text-anchor="middle">🗂️ Cache + 4 nets</text><text class="ts" x="380" y="284" text-anchor="middle">valid? · version? · fingerprints current? · TTL?</text></g>
+        <g class="node c-store"><rect x="585" y="240" width="180" height="60" rx="8"/><text class="t" x="675" y="266" text-anchor="middle">⚡ Saved answer</text><text class="ts" x="675" y="285" text-anchor="middle">all checks pass</text></g>
+        <g class="node c-ai"><rect x="795" y="240" width="185" height="60" rx="8"/><text class="t" x="887" y="266" text-anchor="middle">🧠 Fresh RAG answer</text><text class="ts" x="887" y="285" text-anchor="middle">any check fails</text></g>
+        <path class="edge" d="M175 270 L215 270" marker-end="url(#arrow-i)"/>
+        <path class="edge" d="M545 270 L585 270" marker-end="url(#arrow-i)"/>
+        <path class="edge dash" d="M545 250 L560 232 L870 232 L880 240" marker-end="url(#arrow-i)"/>
+      </svg>
+      <figcaption>Figure 9. Background work keeps the cache correct; foreground checks make sure nothing stale slips out while the background catches up.</figcaption>
+    </figure>
+
+    <h3>Numbers to monitor</h3>
+    <div class="grid">
+      <div class="card"><h4>⏱️ Staleness lag</h4><p>Time from "document changed" to "last affected answer refreshed". Example target: under 15 minutes for high-risk topics.</p></div>
+      <div class="card"><h4>🔎 Net-3 catches</h4><p>How often the serve-time fingerprint check found a stale answer. Rising = the background pipeline is falling behind.</p></div>
+      <div class="card"><h4>👻 Orphans</h4><p>Saved answers with no receipt. Target: zero.</p></div>
+      <div class="card"><h4>📥 Backlogs</h4><p>Stale-queue length, failed regenerations, human-review queue size.</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>10. Jargon dictionary (plain words)</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Term</th><th>Plain meaning</th><th>Everyday analogy</th></tr></thead>
+      <tbody>
+        <tr><td><b>Cache</b></td><td>Stored copies of answers so we don't regenerate them each time.</td><td>Printed answers pinned on a notice board.</td></tr>
+        <tr><td><b>Semantic cache</b></td><td>A cache that also matches questions with the same meaning, not just identical text.</td><td>The receptionist knows "refund period?" and "how long to return?" are the same question.</td></tr>
+        <tr><td><b>Invalidation</b></td><td>Marking a stored answer as no longer trustworthy, so it isn't served.</td><td>Taking an outdated printout off the board.</td></tr>
+        <tr><td><b>Soft vs hard invalidation</b></td><td>Soft = mark stale but keep it. Hard = really delete it.</td><td>Stamping "OUTDATED" on it and filing it, vs shredding it.</td></tr>
+        <tr><td><b>Stale</b></td><td>Out of date: was true, isn't any more.</td><td>Yesterday's bread.</td></tr>
+        <tr><td><b>Lineage / provenance (receipt)</b></td><td>A record of which chunks, versions, prompt and model produced an answer.</td><td>The ingredients label on food.</td></tr>
+        <tr><td><b>Reverse index</b></td><td>A lookup from each chunk to the answers that used it.</td><td>A product-recall list: "batch #14 went into these 3 products".</td></tr>
+        <tr><td><b>Fingerprint / hash</b></td><td>A short code computed from text; any change to the text changes the code.</td><td>A seal on a jar: if it's different, someone opened it.</td></tr>
+        <tr><td><b>CDC</b></td><td>Change Data Capture: the database streams every change as it happens.</td><td>A doorbell that rings whenever something changes.</td></tr>
+        <tr><td><b>TTL</b></td><td>Time To Live: the maximum age before a stored item expires automatically.</td><td>Expiry date on a milk carton.</td></tr>
+        <tr><td><b>Version key</b></td><td>Putting index, prompt and model versions inside the cache key, so a version change makes old entries stop matching.</td><td>New edition of a textbook: old page numbers no longer apply.</td></tr>
+        <tr><td><b>Old-vs-new diff</b></td><td>Comparing the previous answer with the regenerated one to see what changed and whether that's expected.</td><td>"Track changes" in Word.</td></tr>
+        <tr><td><b>Golden set</b></td><td>A fixed list of questions with expert-approved correct answers.</td><td>A practice exam with the answer key.</td></tr>
+        <tr><td><b>Eval</b></td><td>Running the golden set through the system and scoring the results.</td><td>Taking that practice exam and grading it.</td></tr>
+        <tr><td><b>Regression</b></td><td>Something that worked before and is broken now.</td><td>Fixing the tap and finding the shower stopped working.</td></tr>
+        <tr><td><b>Groundedness / faithfulness</b></td><td>Does the answer only say things that are in the retrieved chunks?</td><td>A student who only writes what the textbook says, no guessing.</td></tr>
+        <tr><td><b>Blue/green</b></td><td>Two full copies: blue = live, green = new. Build and test green, then switch users over in one move.</td><td>Stocking a new shelf in the back room and swapping it in.</td></tr>
+        <tr><td><b>Alias / pointer</b></td><td>A stable name ("live") that points at whichever index is current.</td><td>A "Today's menu" sign you can move to a different board.</td></tr>
+        <tr><td><b>Canary rollout</b></td><td>Showing a change to a small share of users first, then gradually more.</td><td>The miners' canary: a small early warning before everyone is exposed.</td></tr>
+        <tr><td><b>Rollback</b></td><td>Going back to the previous working version.</td><td>Ctrl+Z.</td></tr>
+        <tr><td><b>One-step rollback</b></td><td>Rollback is a single instant action (move the pointer), with nothing to rebuild.</td><td>Flipping a light switch back, not rewiring the house.</td></tr>
+        <tr><td><b>Tombstone</b></td><td>A record saying an item was deleted on purpose, so syncs never re-add it.</td><td>A grave marker: "gone, don't dig it up".</td></tr>
+        <tr><td><b>Orphan</b></td><td>A stored answer with no receipt, so you can't tell when it goes stale.</td><td>A jar with no label and no date.</td></tr>
+        <tr><td><b>Stale-while-revalidate</b></td><td>Serve the old copy now and refresh it in the background.</td><td>Handing over yesterday's newspaper while today's is printing. Not OK for policies.</td></tr>
+        <tr><td><b>Eager vs lazy refresh</b></td><td>Eager = regenerate now. Lazy = regenerate only when someone asks again.</td><td>Reprinting popular leaflets now; reprinting rare ones on request.</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
+  <section>
+    <h2>11. Interview Q&amp;A</h2>
+    <details class="qa"><summary>A source document changed and thousands of cached answers may be wrong. What do you do?</summary><div class="answer">
+      <p>Four steps. ① Every cached answer already carries a receipt (lineage) of the chunk IDs and fingerprints it used. ② On a change, I re-chunk the document and compare chunk fingerprints to find exactly which chunks changed. ③ A reverse index (chunk → answers) lets me mark only the affected answers stale, with three backstops: version numbers in the cache key, a fingerprint check at serve time and a TTL. ④ I regenerate the stale answers by priority on a blue/green index, check them with old-vs-new diffs, groundedness and a golden set, roll them out by canary, and keep one-step rollback.</p>
+    </div></details>
+    <details class="qa"><summary>Why not just set a short TTL?</summary><div class="answer">
+      <p>Too long a TTL serves wrong answers until expiry. Too short a TTL throws away good answers constantly, which kills the hit rate and raises LLM cost. TTL doesn't know <i>what</i> changed. Use it as the last safety net, not the main mechanism.</p>
+    </div></details>
+    <details class="qa"><summary>Your invalidation pipeline is 10 minutes behind. How do you avoid serving stale answers meanwhile?</summary><div class="answer">
+      <p>The serve-time fingerprint check (net 3). Before serving, compare the fingerprints on the answer's receipt with the current chunk fingerprints in a fast key-value store. If any differ, skip the cache and generate fresh. It costs milliseconds and doesn't depend on the background pipeline being up to date.</p>
+    </div></details>
+    <details class="qa"><summary>How do you make sure the regenerated answers are actually better?</summary><div class="answer">
+      <p>Old-vs-new diff (an expected change auto-approves, an unexpected change or a sudden "I don't know" goes to a human), a groundedness check against the new chunks, and a golden-set eval that must not regress before the index switch. Then a canary to 5% of users while watching thumbs-down, escalation and re-ask rates. I also update golden-set answers whose sources changed, otherwise the exam marks correct new answers as wrong.</p>
+    </div></details>
+    <details class="qa"><summary>What's different when a document is deleted rather than edited?<span class="tag senior">senior</span></summary><div class="answer">
+      <p>Hard invalidation, not soft: remove chunks and vectors, delete dependent answers, summaries, graph facts and agent memory, and remove it from eval/training data, all by following lineage. Then write a tombstone so a later re-sync doesn't re-ingest it. For compliance deletions, log the deletion for audit (without the content).</p>
+    </div></details>
+    <details class="qa"><summary>You changed the prompt template, not a document. What gets invalidated?<span class="tag senior">senior</span></summary><div class="answer">
+      <p>Potentially every answer, because they were all made with the old prompt. Because <code>prompt_version</code> is part of the cache key, bumping it makes every old entry stop matching automatically (net 2), with no mass delete. To avoid a cost and latency spike, warm the cache by pre-generating the most-asked questions under the new version, and canary the prompt change first.</p>
+    </div></details>
+  </section>
+
+  <section>
+    <h2>12. Say this in the interview</h2>
+    <div class="callout say"><span class="label">One-paragraph answer</span><p>"I treat cached answers as derived data with receipts. Each answer records the chunk IDs and fingerprints it was grounded on, plus index, prompt and model versions. When a source changes, I diff chunk fingerprints, use a reverse index to mark only the affected answers stale, and verify fingerprints again at serve time, with a TTL as the final backstop. I refresh hot and high-risk answers first on a blue/green index, check them with old-vs-new diffs, groundedness and a golden-set eval, roll out by canary, and can roll back in one step by flipping the index alias. Deletions are hard-invalidated across every derived artifact and leave a tombstone so they can't come back."</p></div>
+  </section>
+</main>
+</div>
+<script src="assets/glossary.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

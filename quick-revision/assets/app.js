@@ -12,6 +12,7 @@
     ["09-latest-advancements.html", "9. Latest Advancements & Staying Current"],
     ["10-gcp-rag-agent-architecture.html", "10. GCP RAG & Agent Architecture"],
     ["11-rag-agent-evaluation.html", "11. Evaluating RAG & Agents"],
+    ["12-cache-invalidation-freshness.html", "12. Keeping RAG Answers Fresh"],
   ];
 
   // ---- theme ----
